@@ -29,6 +29,16 @@ _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
 
 
+def _online_mxfp8_enabled() -> bool:
+    """VLLM_ML5_ONLINE_MXFP8, unless VLLM_ML5_ONLINE_INT4 takes precedence."""
+    if envs.VLLM_ML5_ONLINE_MXFP8 and envs.VLLM_ML5_ONLINE_INT4:
+        logger.warning_once(
+            "VLLM_ML5_ONLINE_INT4 takes precedence over VLLM_ML5_ONLINE_MXFP8."
+        )
+        return False
+    return envs.VLLM_ML5_ONLINE_MXFP8
+
+
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
     if not isinstance(qcfg, dict):
         return False
@@ -69,7 +79,7 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     if not (has_built_mxfp8 or has_hf_mxfp8):
         return
 
-    if envs.VLLM_ML5_ONLINE_MXFP8:
+    if _online_mxfp8_enabled():
         if vllm_config.parallel_config.tensor_parallel_size != 1:
             raise ValueError("VLLM_ML5_ONLINE_MXFP8 requires TP=1")
         return
@@ -132,7 +142,7 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
         quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
     ):
         return
-    if envs.VLLM_ML5_ONLINE_MXFP8 or load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
+    if _online_mxfp8_enabled() or load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
         return
     hf_config = draft_model_config.hf_config
     text_config = getattr(hf_config, "text_config", hf_config)

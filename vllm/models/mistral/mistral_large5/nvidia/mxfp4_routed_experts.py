@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load ML5 routed experts from BF16 or packed MXFP4; serve them as MXFP4 x MXFP8."""
 
-import os
 from typing import Any, cast
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -67,16 +67,6 @@ _INT4_METHODS = {
     32: Int4PerGroup32AsymLMHeadMethod,
 }
 _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
-
-
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "0").lower() in ("1", "true")
-
-
-def online_int4_enabled() -> bool:
-    """Opt-in (VLLM_ML5_ONLINE_INT4=1): serve the trunk's linears as asymmetric
-    INT4 W4A16, quantized at load time (see `_online_int4_linear_method`)."""
-    return _env_flag("VLLM_ML5_ONLINE_INT4")
 
 
 def _empty_mma_scales(scales: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
@@ -521,7 +511,7 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        if online_int4_enabled() and isinstance(layer, LinearBase | ParallelLMHead):
+        if envs.VLLM_ML5_ONLINE_INT4 and isinstance(layer, LinearBase | ParallelLMHead):
             return self._online_int4_linear_method(layer, prefix)
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
             if current_platform.is_device_capability(90) or current_platform.is_device_capability_family(120):
@@ -542,25 +532,20 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
         indexer, the checkpoint's MXFP8 attention with VLLM_ML5_KEEP_ATTN=1 and
         the latent projections with VLLM_ML5_KEEP_LATENT=1."""
         if isinstance(layer, ParallelLMHead):
-            keep = not _env_flag("VLLM_ML5_INT4_LM_HEAD")
+            keep = not envs.VLLM_ML5_INT4_LM_HEAD
         else:
             keep = ".indexer." in prefix or (
-                _env_flag("VLLM_ML5_KEEP_ATTN")
+                envs.VLLM_ML5_KEEP_ATTN
                 and ".self_attn." in prefix
                 and not self.is_layer_excluded(prefix)
             )
         if keep:
             return super().get_quant_method(layer, prefix)
-        if _env_flag("VLLM_ML5_KEEP_LATENT") and prefix.endswith(_LATENT_PROJECTIONS):
+        if envs.VLLM_ML5_KEEP_LATENT and prefix.endswith(_LATENT_PROJECTIONS):
             # Also when the checkpoint has no scales for them (excluded).
             return build_linear_method(self, self.quant_method, prefix)
-        group_size = int(os.environ.get("VLLM_ML5_INT4_GROUP_SIZE", "32"))
-        if group_size not in _INT4_METHODS:
-            raise ValueError(
-                f"VLLM_ML5_INT4_GROUP_SIZE must be 16 or 32, got {group_size}"
-            )
-        mse_clip = _env_flag("VLLM_ML5_INT4_MSE_CLIP")
-        return _INT4_METHODS[group_size](mse_clip=mse_clip)
+        method = _INT4_METHODS[int(envs.VLLM_ML5_INT4_GROUP_SIZE)]
+        return method(mse_clip=envs.VLLM_ML5_INT4_MSE_CLIP)
 
 
 class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(

@@ -3,7 +3,6 @@
 """vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
 
 import copy
-import os
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -13,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -372,7 +372,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         )
         # Pad smaller batches to this many rows so the lm_head runs as a GEMM, not
         # a slower 1-row GEMV (e.g. cuBLAS on sm_12x). 0 disables it.
-        self.lm_head_pad_m = int(os.environ.get("VLLM_MTP_LM_HEAD_PAD_M", "0"))
+        self.lm_head_pad_m = envs.VLLM_MTP_LM_HEAD_PAD_M
 
     def embed_input_ids(
         self,

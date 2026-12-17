@@ -53,6 +53,9 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
     OnlineLinearBase,
 )
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    OnlineLMHeadMethodBase,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -100,7 +103,6 @@ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
-    online_int4_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
@@ -1057,7 +1059,7 @@ def prepare_ml5_weights(
 
         yield mapped_name, tensor
 
-    if envs.VLLM_ML5_ONLINE_MXFP8 or online_int4_enabled():
+    if envs.VLLM_ML5_ONLINE_MXFP8 or envs.VLLM_ML5_ONLINE_INT4:
         # MXFP8 layers that the checkpoint ships unscaled.
         for layer in sorted(pending_bf16.keys() & mxfp8_linears):
             qweight, qscale = quantize_weight_to_mxfp8(pending_bf16.pop(layer))
@@ -1110,7 +1112,9 @@ class MistralLarge5ForCausalLM(
                 prefix=head_prefix,
                 quant_method=head_method,
             )
-            if head_method is not None:
+            if head_method is not None or isinstance(
+                self.lm_head.quant_method, OnlineLMHeadMethodBase
+            ):
                 # Bound the temporary BF16 and FP32 logits during prompt scoring.
                 self.prompt_logprobs_chunk_size = 128
             if config.tie_word_embeddings:
@@ -1130,20 +1134,26 @@ class MistralLarge5ForCausalLM(
     def _get_lm_head_quant_method(
         self, vllm_config: VllmConfig, prefix: str
     ) -> LinearMethodBase | None:
+        """The VLLM_ML5_{MXFP8,FP8}_LM_HEAD method. The quant config applies
+        VLLM_ML5_INT4_LM_HEAD (with VLLM_ML5_ONLINE_INT4) itself."""
         use_mxfp8 = envs.VLLM_ML5_MXFP8_LM_HEAD
         use_fp8 = envs.VLLM_ML5_FP8_LM_HEAD
+        use_int4 = envs.VLLM_ML5_ONLINE_INT4 and envs.VLLM_ML5_INT4_LM_HEAD
+        if use_mxfp8 + use_fp8 + use_int4 > 1:
+            raise ValueError(
+                "Set only one of VLLM_ML5_MXFP8_LM_HEAD, VLLM_ML5_FP8_LM_HEAD and "
+                "VLLM_ML5_INT4_LM_HEAD"
+            )
+        if (use_mxfp8 or use_fp8 or use_int4) and getattr(
+            vllm_config.speculative_config, "draft_lm_head_quantization", None
+        ):
+            raise ValueError("ML5 online lm_head quantization uses the shared MTP head")
         if not (use_mxfp8 or use_fp8):
             return None
-        if use_mxfp8 and use_fp8:
-            raise ValueError(
-                "Set only one of VLLM_ML5_MXFP8_LM_HEAD and VLLM_ML5_FP8_LM_HEAD"
-            )
         if vllm_config.parallel_config.tensor_parallel_size != 1:
             raise ValueError("ML5 online lm_head quantization requires TP=1")
         if self.config.tie_word_embeddings:
             raise ValueError("ML5 online lm_head quantization requires untied weights")
-        if getattr(vllm_config.speculative_config, "draft_lm_head_quantization", None):
-            raise ValueError("ML5 online lm_head quantization uses the shared MTP head")
         if use_fp8:
             return Fp8PtpcOnlineLinearMethod()
         if not isinstance(self.quant_config, ModelOptMxFp8Config) or isinstance(
