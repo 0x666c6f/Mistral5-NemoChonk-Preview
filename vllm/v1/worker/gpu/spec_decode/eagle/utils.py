@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
@@ -155,6 +156,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                 if sh is not None and hasattr(sh, "head"):
                     del sh.head
                     sh.head = draft_head
+        if speculative_config.draft_lm_head_quantization is not None:
+            # The quantized head runs in the model dtype; the target still
+            # verifies with its own head_dtype.
+            for module in eagle_model.modules():
+                if isinstance(module, LogitsProcessor):
+                    module.head_dtype = None
 
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that
