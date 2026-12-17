@@ -580,6 +580,9 @@ class DraftModelSpeculator(BaseSpeculator):
 
         Speculators that write only a subset of columns each step override this.
         """
+        # A quantized draft lm_head runs in the model dtype, not head_dtype.
+        if self.speculative_config.draft_lm_head_quantization is not None:
+            return self.dtype, 0.0
         return vllm_config.model_config.head_dtype, 0.0
 
     def _validate_local_argmax_reduction(self) -> None:
