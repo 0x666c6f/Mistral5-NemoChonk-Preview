@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_MXFP8_FLASHINFER_PAD_M: Literal["0", "32"] = "0"
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -1353,6 +1354,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
+    ),
+    # On SM12x, set to 32 to pad small FlashInfer CUTLASS MXFP8 GEMMs to 32 rows.
+    "VLLM_MXFP8_FLASHINFER_PAD_M": env_with_choices(
+        "VLLM_MXFP8_FLASHINFER_PAD_M", "0", ["0", "32"]
     ),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;

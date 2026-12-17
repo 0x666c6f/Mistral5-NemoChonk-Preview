@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -66,6 +67,14 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+)."""
 
     supports_pre_processed_weights = True
+
+    def __init__(self, config: Mxfp8LinearLayerConfig) -> None:
+        super().__init__(config)
+        self.pad_m = (
+            int(envs.VLLM_MXFP8_FLASHINFER_PAD_M)
+            if current_platform.is_device_capability_family(120)
+            else 0
+        )
 
     @classmethod
     def is_supported(
@@ -137,6 +146,14 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
                 x.view(-1, K), is_sf_swizzled_layout=True
             )
 
+        m = input_mxfp8.shape[0]
+        pad_rows = self.pad_m > 0 and 0 < m < self.pad_m
+        if pad_rows:
+            # F8_128x4 scales already cover 128 rows, including the padding.
+            input_mxfp8 = torch.nn.functional.pad(
+                input_mxfp8.view(torch.uint8), (0, 0, 0, self.pad_m - m)
+            ).view(input_mxfp8.dtype)
+
         if not weight.is_contiguous():
             weight = weight.contiguous()
 
@@ -148,6 +165,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
             out_dtype=out_dtype,
             backend="cutlass",
         )
+        if pad_rows:
+            output = output[:m]
         if padded_n != N:
             output = output[:, :N].contiguous()
 
