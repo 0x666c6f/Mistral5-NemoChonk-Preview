@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -20,8 +21,15 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    build_linear_method,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup16AsymLMHeadMethod,
+    Int4PerGroup32AsymLMHeadMethod,
+)
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineMoEMethod,
@@ -54,6 +62,11 @@ ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
     "mistral_bf16_mxfp4_mxfp8_routed_experts"
 )
 PACKED_MXFP4_ROUTED_EXPERTS = "packed_mxfp4_routed_experts"
+_INT4_METHODS = {
+    16: Int4PerGroup16AsymLMHeadMethod,
+    32: Int4PerGroup32AsymLMHeadMethod,
+}
+_LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 
 
 def _empty_mma_scales(scales: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
@@ -498,6 +511,8 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        if envs.VLLM_ML5_ONLINE_INT4 and isinstance(layer, LinearBase | ParallelLMHead):
+            return self._online_int4_linear_method(layer, prefix)
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
             if current_platform.is_device_capability(90) or current_platform.is_device_capability_family(120):
                 if self.packed_routed_experts:
@@ -507,6 +522,30 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
                 moe=layer.moe_config, packed=self.packed_routed_experts
             )
         return super().get_quant_method(layer, prefix)
+
+    def _online_int4_linear_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        """INT4 (VLLM_ML5_INT4_GROUP_SIZE=32|16, MSE-clipped with
+        VLLM_ML5_INT4_MSE_CLIP=1) for the linears, except that the lm_head is
+        INT4 only with VLLM_ML5_INT4_LM_HEAD=1 and these stay in MXFP8: the
+        indexer, the checkpoint's MXFP8 attention with VLLM_ML5_KEEP_ATTN=1 and
+        the latent projections with VLLM_ML5_KEEP_LATENT=1."""
+        if isinstance(layer, ParallelLMHead):
+            keep = not envs.VLLM_ML5_INT4_LM_HEAD
+        else:
+            keep = ".indexer." in prefix or (
+                envs.VLLM_ML5_KEEP_ATTN
+                and ".self_attn." in prefix
+                and not self.is_layer_excluded(prefix)
+            )
+        if keep:
+            return super().get_quant_method(layer, prefix)
+        if envs.VLLM_ML5_KEEP_LATENT and prefix.endswith(_LATENT_PROJECTIONS):
+            # Also when the checkpoint has no scales for them (excluded).
+            return build_linear_method(self, self.quant_method, prefix)
+        method = _INT4_METHODS[int(envs.VLLM_ML5_INT4_GROUP_SIZE)]
+        return method(mse_clip=envs.VLLM_ML5_INT4_MSE_CLIP)
 
 
 class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(

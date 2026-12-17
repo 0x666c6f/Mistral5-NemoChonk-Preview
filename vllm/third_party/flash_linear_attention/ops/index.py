@@ -9,9 +9,9 @@
 # ruff: noqa: E501
 import torch
 
+from vllm.triton_utils import triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.triton_utils import triton
 
 from .utils import tensor_cache
 
@@ -26,11 +26,18 @@ def prepare_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Te
     # This will be fixed by https://github.com/vllm-project/vllm/pull/51540.
     with gpu_sync_allowed():
         chunk_counts = triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
-    indices = torch.cat([torch.arange(n) for n in chunk_counts])
-    chunk_indices = torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1)
-    return async_tensor_h2d(
-        chunk_indices, device=cu_seqlens.device, dtype=cu_seqlens.dtype
-    )
+    chunk_indices = torch.tensor(
+        [
+            (seq, chunk)
+            for seq, count in enumerate(chunk_counts)
+            for chunk in range(count)
+        ],
+        dtype=cu_seqlens.dtype,
+        device="cpu",
+    ).reshape(-1, 2)
+    if cu_seqlens.device.type == "cpu":
+        return chunk_indices
+    return async_tensor_h2d(chunk_indices, device=cu_seqlens.device)
 
 
 @tensor_cache

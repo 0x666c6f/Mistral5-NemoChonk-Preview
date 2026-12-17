@@ -10,6 +10,12 @@ import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    is_available as is_ll_bf16_gemm_available,
+)
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    is_sm12x_supported as is_ll_bf16_sm12x_supported,
+)
 from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     UnquantizedLinearMethod,
@@ -90,10 +96,24 @@ class GateLinear(ReplicatedLinear):
             and not bias
             and not batch_invariant
         )
+        can_use_sm12x_bf16 = (
+            not bias
+            and not batch_invariant
+            and input_size % 8 == 0
+            and (params_dtype or torch.get_default_dtype()) == torch.bfloat16
+            and is_ll_bf16_sm12x_supported()
+        )
 
         # If fp32 compute is required and no specialized kernel is available,
         # store weights in fp32 so the fallback linear path computes in fp32.
-        if force_fp32_compute and not can_use_specialized_kernels:
+        if force_fp32_compute and not (
+            can_use_specialized_kernels
+            or (
+                can_use_sm12x_bf16
+                and out_dtype == torch.float32
+                and quant_config is None
+            )
+        ):
             params_dtype = torch.float32
 
         super().__init__(
@@ -148,8 +168,7 @@ class GateLinear(ReplicatedLinear):
         # bf16->fp32 copy kernel that otherwise runs before grouped_topk. This is
         # the plain cuBLAS (CUDA) / hipBLASLt (ROCm) out_dtype epilogue, so it
         # applies on any CUDA-alike device (no bias, since torch.mm has no bias
-        # term). The specialized-kernel gate above excludes family-120 Blackwell
-        # (GB10 / DGX Spark), which this tier still covers. See #49921.
+        # term). See #49921.
         self._router_gemm_no_bias = self.is_unquantized and not bias
         self._router_gemm_cublas_capable = (
             (current_platform.is_cuda() or current_platform.is_rocm())
@@ -194,21 +213,21 @@ class GateLinear(ReplicatedLinear):
         # SM90+ required because:
         # 1. PDL support. Both dot-product and split-K kernels.
         # 2. Thread Block Clusters. Split-K kernel for cross-CTA reduction.
-        self.allow_ll_bf16_gemm = False
+        self._ll_bf16_router_capable = (
+            self.is_unquantized
+            and self.weight.dtype == torch.bfloat16
+            and (can_use_specialized_kernels or can_use_sm12x_bf16)
+            and is_ll_bf16_gemm_available()
+        )
+        self.allow_ll_bf16_gemm = (
+            self._ll_bf16_router_capable and self.out_dtype == torch.float32
+        )
         self.allow_ll_fp32w_gemm = False
         if can_use_specialized_kernels:
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                is_available as is_ll_bf16_gemm_available,
-            )
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
             )
 
-            self.allow_ll_bf16_gemm = (
-                is_ll_bf16_gemm_available()
-                and self.weight.dtype == torch.bfloat16
-                and self.out_dtype == torch.float32
-            )
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32
@@ -274,19 +293,14 @@ class GateLinear(ReplicatedLinear):
             self._rocm_bf16x3_weight_eligible and out_dtype == torch.float32
         )
 
+        self.allow_ll_bf16_gemm = (
+            self._ll_bf16_router_capable and out_dtype == torch.float32
+        )
         if self.allow_specialized_router_gemm:
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                is_available as is_ll_bf16_gemm_available,
-            )
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
             )
 
-            self.allow_ll_bf16_gemm = (
-                is_ll_bf16_gemm_available()
-                and self.weight.dtype == torch.bfloat16
-                and out_dtype == torch.float32
-            )
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32
@@ -304,16 +318,10 @@ class GateLinear(ReplicatedLinear):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
         # any dims w/ K divisible by 8)
-        if (
-            self.allow_ll_bf16_gemm
-            and x.shape[0] <= self.LL_BF16_MAX_TOKENS
-            and x.dtype == torch.bfloat16
-        ):
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                ll_bf16_gemm,
+        if self.allow_ll_bf16_gemm and x.ndim == 2 and x.dtype == torch.bfloat16:
+            output = torch.ops.vllm.ll_bf16_router_gemm_dispatch(
+                x, self.weight, self.LL_BF16_MAX_TOKENS
             )
-
-            output = ll_bf16_gemm(x, self.weight)
             return self._return(output)
 
         # Tier 5: ROCm bf16x3 router GEMM. Checked before tier 2 because both
@@ -539,6 +547,30 @@ direct_register_custom_op(
     op_name="rocm_bf16x3_router_gemm_dispatch",
     op_func=rocm_bf16x3_router_gemm_dispatch_impl,
     fake_impl=rocm_bf16x3_router_gemm_dispatch_fake,
+)
+
+
+def ll_bf16_router_gemm_dispatch_impl(
+    x: torch.Tensor, weight: torch.Tensor, max_tokens: int
+) -> torch.Tensor:
+    # Keep the token-count dispatch out of the compiled model graph.
+    if 0 < x.shape[0] <= max_tokens and x.is_contiguous():
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
+
+        return ll_bf16_gemm(x, weight)
+    return torch.mm(x, weight.T, out_dtype=torch.float32)
+
+
+def ll_bf16_router_gemm_dispatch_fake(
+    x: torch.Tensor, weight: torch.Tensor, max_tokens: int
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="ll_bf16_router_gemm_dispatch",
+    op_func=ll_bf16_router_gemm_dispatch_impl,
+    fake_impl=ll_bf16_router_gemm_dispatch_fake,
 )
 
 

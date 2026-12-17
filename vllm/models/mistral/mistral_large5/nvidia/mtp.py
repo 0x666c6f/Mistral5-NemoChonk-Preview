@@ -8,9 +8,11 @@ from typing import ClassVar
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -368,6 +370,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        # Pad smaller batches to this many rows so the lm_head runs as a GEMM, not
+        # a slower 1-row GEMV (e.g. cuBLAS on sm_12x). 0 disables it.
+        self.lm_head_pad_m = envs.VLLM_MTP_LM_HEAD_PAD_M
 
     def embed_input_ids(
         self,
@@ -397,7 +402,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        num_rows = hidden_states.shape[0]
+        if num_rows >= self.lm_head_pad_m:
+            return self.logits_processor(self.lm_head, hidden_states)
+        padded = F.pad(hidden_states, (0, 0, 0, self.lm_head_pad_m - num_rows))
+        logits = self.logits_processor(self.lm_head, padded)
+        return None if logits is None else logits[:num_rows]
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")

@@ -72,6 +72,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
@@ -90,6 +91,44 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _clamped_relu2_bf16_kernel(
+    x_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    num_elements: tl.tensor,
+    limit: tl.tensor,
+    BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+) -> None:
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_elements
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    # Same ops as Humming's CLAMPED_RELU2_NO_MUL expression, so bit-exact.
+    clamped = (limit * tldevice.tanh(tl.div_rn(x, limit))).to(tl.bfloat16)
+    relu = tl.maximum(clamped.to(tl.float32), 0.0)
+    tl.store(out_ptr + offsets, (relu * relu).to(tl.bfloat16), mask=mask)
+
+
+def _clamped_relu2_bf16(x: torch.Tensor, out: torch.Tensor, limit: float) -> None:
+    assert x.is_contiguous() and out.is_contiguous() and x.shape == out.shape
+    num_elements = x.numel()
+    if num_elements == 0:
+        return
+    block_size = 512
+    _clamped_relu2_bf16_kernel[(triton.cdiv(num_elements, block_size),)](
+        x,
+        out,
+        num_elements,
+        limit,
+        BLOCK_SIZE=block_size,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
+    )
 
 
 def _is_humming_quant_method() -> bool:
@@ -393,6 +432,23 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         if not has_input_processing:
             # may_process_input would return the inputs unchanged, without scales.
             return inputs, None, None
+        if (
+            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and envs.VLLM_ML5_FAST_MOE_ACT
+            and not mode.should_quantize
+            and (hadamard_block_size or 1) == 1
+            and scatter_idx is None
+            and num_valid_tokens is None
+            and not self.is_batched()
+            and quanted_input is not None
+            and inputs.dtype == quanted_input.dtype == torch.bfloat16
+        ):
+            # Unquantized activation-only step: one Triton launch, without
+            # Humming's input-processing launch overhead.
+            limit = self.activation_config.activation_clamped_relu2_limit
+            assert limit is not None, "CLAMPED_RELU2_NO_MUL requires a limit"
+            _clamped_relu2_bf16(inputs, quanted_input, limit)
+            return quanted_input, None, None
 
         activation_kwargs = {}
         if activation is not None:

@@ -23,6 +23,11 @@ CHUNK_SIZE = 1024
 TOPK_MAX_ELEMENTS = 64 << 20
 
 
+def _prompt_chunk_size(logits_fn: Callable[[torch.Tensor], torch.Tensor]) -> int:
+    model = getattr(logits_fn, "__self__", None)
+    return getattr(model, "prompt_logprobs_chunk_size", None) or CHUNK_SIZE
+
+
 @dataclass(slots=True)
 class _TokenIdScores:
     token_ids: torch.Tensor  # [num_rows, num_ids], on device
@@ -79,6 +84,7 @@ class PromptLogprobsWorker:
         if not self.token_id_scores:
             return {}
         logits_mode = self.logprobs_mode in ("raw_logits", "processed_logits")
+        chunk_size = _prompt_chunk_size(logits_fn)
         out: dict[str, torch.Tensor] = {}
         for i, req_id in enumerate(input_batch.req_ids):
             req = self.token_id_scores.get(req_id)
@@ -106,8 +112,8 @@ class PromptLogprobsWorker:
             lo = max(start, chunk_start)
             hi = min(chunk_end, prompt_len - 1)
             base = int(input_batch.query_start_loc_np[i]) - chunk_start
-            for a in range(lo, hi, CHUNK_SIZE):
-                b = min(a + CHUNK_SIZE, hi)
+            for a in range(lo, hi, chunk_size):
+                b = min(a + chunk_size, hi)
                 logits = logits_fn(hidden_states[base + a : base + b])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
@@ -302,8 +308,9 @@ def compute_prompt_logprobs_with_chunking(
     ranks: torch.Tensor | None = None
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, num_tokens, CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    chunk_size = _prompt_chunk_size(logits_fn)
+    for start_idx in range(0, num_tokens, chunk_size):
+        end_idx = start_idx + chunk_size
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         vocab_size = prompt_logits.shape[-1]
