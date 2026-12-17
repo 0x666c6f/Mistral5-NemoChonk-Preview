@@ -49,7 +49,10 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMxFp8Config,
     build_linear_method,
 )
-from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PtpcOnlineLinearMethod,
+    OnlineLinearBase,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -97,6 +100,7 @@ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+    online_int4_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
@@ -907,13 +911,15 @@ def _linear_precision_sets_for_module(
             parent, dot, leaf = name.rpartition(".")
             shards = packed_modules_mapping.get(leaf, [leaf])
             expanded = [f"{parent}{dot}{shard}" for shard in shards]
-            if isinstance(module.quant_method, UnquantizedLinearMethod):
+            # Online methods quantize the BF16 weight at load time.
+            if isinstance(
+                module.quant_method, (UnquantizedLinearMethod, OnlineLinearBase)
+            ):
                 bf16_linears.update(expanded)
             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
                 mxfp8_linears.update(expanded)
         elif (
             isinstance(module, ParallelLMHead)
-            and getattr(module, "upcast_logits", False)
             and module.weight.dtype == MXFP8_VALUE_DTYPE
         ):
             mxfp8_linears.add(name)
@@ -1051,7 +1057,8 @@ def prepare_ml5_weights(
 
         yield mapped_name, tensor
 
-    if envs.VLLM_ML5_ONLINE_MXFP8:
+    if envs.VLLM_ML5_ONLINE_MXFP8 or online_int4_enabled():
+        # MXFP8 layers that the checkpoint ships unscaled.
         for layer in sorted(pending_bf16.keys() & mxfp8_linears):
             qweight, qscale = quantize_weight_to_mxfp8(pending_bf16.pop(layer))
             yield f"{layer}.weight", qweight
@@ -1104,7 +1111,6 @@ class MistralLarge5ForCausalLM(
                 quant_method=head_method,
             )
             if head_method is not None:
-                self.lm_head.upcast_logits = True
                 # Bound the temporary BF16 and FP32 logits during prompt scoring.
                 self.prompt_logprobs_chunk_size = 128
             if config.tie_word_embeddings:
