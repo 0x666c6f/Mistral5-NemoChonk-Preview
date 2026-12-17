@@ -282,6 +282,8 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        # DCP local sequence lengths are not advanced between draft steps.
+        self.supports_draft_decode_metadata_update = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -422,6 +424,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         return replace(
             metadata, block_table=blk_table, slot_mapping=slot_mapping, prefill=prefill
         )
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # Decode metadata only views persistent device buffers (block table,
+        # slot mapping, token_to_req) that draft steps update in place.
+        pass
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
