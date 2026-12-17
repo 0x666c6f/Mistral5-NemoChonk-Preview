@@ -146,6 +146,9 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_ML5_ONLINE_MXFP8: bool = False
+    VLLM_ML5_MXFP8_LM_HEAD: bool = False
+    VLLM_ML5_FP8_LM_HEAD: bool = False
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -1353,6 +1356,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
+    ),
+    # Quantize unscaled ML5 projections to MXFP8 at load time (TP=1).
+    "VLLM_ML5_ONLINE_MXFP8": lambda: (
+        os.getenv("VLLM_ML5_ONLINE_MXFP8", "0").lower() in ("true", "1")
+    ),
+    # Select one format for the shared ML5 target and MTP lm_head (TP=1).
+    "VLLM_ML5_MXFP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_MXFP8_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_FP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_FP8_LM_HEAD", "0").lower() in ("true", "1")
     ),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;
