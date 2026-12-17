@@ -304,6 +304,10 @@ kInt4StaticAsym = QuantKey(
 kInt4Static32Asym = QuantKey(
     scalar_types.uint4, scale=kInt4Static32GroupScale, symmetric=False
 )
+kInt4Static16GroupScale = ScaleDesc(torch.float16, True, GroupShape(1, 16))
+kInt4Static16Asym = QuantKey(
+    scalar_types.uint4, scale=kInt4Static16GroupScale, symmetric=False
+)
 
 kInt8StaticChannelSym = QuantKey(torch.int8, kStaticChannelScale, symmetric=True)
 kInt8DynamicTokenSym = QuantKey(torch.int8, kDynamicTokenScale, symmetric=True)

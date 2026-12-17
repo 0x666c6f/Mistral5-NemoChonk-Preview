@@ -40,8 +40,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
 )
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_VALUE_DTYPE,
+    _mxfp8_e4m3_quantize_torch,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -85,6 +87,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForwar
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
+    online_int4_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
@@ -886,7 +889,10 @@ def _linear_precision_sets_for_module(
             parent, dot, leaf = name.rpartition(".")
             shards = packed_modules_mapping.get(leaf, [leaf])
             expanded = [f"{parent}{dot}{shard}" for shard in shards]
-            if isinstance(module.quant_method, UnquantizedLinearMethod):
+            # Online methods quantize the BF16 weight at load time.
+            if isinstance(
+                module.quant_method, (UnquantizedLinearMethod, OnlineLinearBase)
+            ):
                 bf16_linears.update(expanded)
             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
                 mxfp8_linears.update(expanded)
@@ -1020,6 +1026,13 @@ def prepare_ml5_weights(
 
         yield mapped_name, tensor
 
+    if online_int4_enabled():
+        # Layers kept in MXFP8 that the checkpoint ships unscaled.
+        for layer, bf16_w in pending_bf16.items():
+            qweight, qscale = _mxfp8_e4m3_quantize_torch(bf16_w)
+            yield f"{layer}.weight", qweight
+            yield f"{layer}.weight_scale", qscale
+        pending_bf16.clear()
     assert not pending_bf16, (
         f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"
     )
