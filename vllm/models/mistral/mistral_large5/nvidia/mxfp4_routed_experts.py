@@ -499,7 +499,7 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            if current_platform.is_device_capability(90):
+            if current_platform.is_device_capability(90) or current_platform.is_device_capability_family(120):
                 if self.packed_routed_experts:
                     return Mxfp4MoEMethod(moe=layer.moe_config)
                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
