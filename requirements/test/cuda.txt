@@ -504,9 +504,9 @@ blake3==1.0.9 \
     --hash=sha256:f9d8b6c6af52a8ff499debf5fd15d7395e0ed837ec2a80fd828b4c6b970de3ed \
     --hash=sha256:fe3c59f8a7b5460fd374b264559c5da7af0a33657a9eca95fff6d843f02cde9e
     # via -r requirements/test/../common.txt
-blobfile==3.0.0 \
-    --hash=sha256:32ec777414de7bb2a76ca812a838f0d33327ca28ae844a253503cde625cdf2f1 \
-    --hash=sha256:48ecc3307e622804bd8fe13bf6f40e6463c4439eba7a1f9ad49fd78aa63cc658
+blobfile==4.0.0 \
+    --hash=sha256:484bca62b142994b32e257a34cd9405418acc74ca845cc0b95bfef468dd2221c \
+    --hash=sha256:d058a569cc0911eddc3fe6814e756b64bf412c2133f2755d46367486b0cee186
     # via
     #   -r requirements/test/cuda.in
     #   gpt-oss
