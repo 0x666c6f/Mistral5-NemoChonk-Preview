@@ -11,6 +11,7 @@ unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 
 from pathlib import Path
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -66,6 +67,11 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
         text_qcfg
     )
     if not (has_built_mxfp8 or has_hf_mxfp8):
+        return
+
+    if envs.VLLM_ML5_ONLINE_MXFP8:
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("VLLM_ML5_ONLINE_MXFP8 requires TP=1")
         return
 
     load_format = vllm_config.load_config.load_format
@@ -126,7 +132,7 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
         quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
     ):
         return
-    if load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
+    if envs.VLLM_ML5_ONLINE_MXFP8 or load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
         return
     hf_config = draft_model_config.hf_config
     text_config = getattr(hf_config, "text_config", hf_config)
