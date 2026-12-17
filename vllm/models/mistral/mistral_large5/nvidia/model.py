@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -34,13 +35,23 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    LinearMethodBase,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
 )
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    build_linear_method,
+)
+from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -85,6 +96,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForwar
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
+    MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
 )
 from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
@@ -150,14 +162,9 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_weight_to_mxfp8(
-    weight: torch.Tensor, scale: torch.Tensor
+    weight: torch.Tensor, scale: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a BF16 weight using its FP32 or E8M0 uint8 block scale."""
-    m, n = scale.shape
-    assert weight.shape[0] % m == 0 and weight.shape[1] % n == 0, (
-        f"Weight shape {tuple(weight.shape)} is not divisible by scale shape "
-        f"{tuple(scale.shape)}"
-    )
+    """Quantize a BF16 weight with checkpoint scales or online block-32 scales."""
     if (
         weight.device.type == "cpu"
         and current_platform.is_cuda()
@@ -165,9 +172,24 @@ def quantize_weight_to_mxfp8(
     ):
         device = torch.device("cuda", current_platform.current_device())
         weight = weight.to(device, non_blocking=True)
-        scale = scale.to(device, non_blocking=True)
+
+    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
+    if scale is None:
+        rows, columns = weight.shape
+        if columns % MXFP8_BLOCK_SIZE:
+            raise ValueError(f"MXFP8 requires K divisible by {MXFP8_BLOCK_SIZE}")
+        blocks = weight.view(rows, columns // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE)
+        amax = blocks.abs().amax(dim=-1).float()
+        exponent = torch.ceil(torch.log2(amax / finfo.max)).clamp(-126, 127)
+        scale = torch.exp2(exponent)
     elif scale.device != weight.device:
         scale = scale.to(weight.device, non_blocking=True)
+
+    m, n = scale.shape
+    assert weight.shape[0] % m == 0 and weight.shape[1] % n == 0, (
+        f"Weight shape {tuple(weight.shape)} is not divisible by scale shape "
+        f"{tuple(scale.shape)}"
+    )
     if scale.dtype == torch.uint8:
         e8m0 = scale
         scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
@@ -176,7 +198,6 @@ def quantize_weight_to_mxfp8(
         scale_f32 = scale
     bm, bn = weight.shape[0] // m, weight.shape[1] // n
     scaled = (weight.view(m, bm, n, bn) / scale_f32.view(m, 1, n, 1)).reshape_as(weight)
-    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
     qweight = scaled.clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
     return qweight, e8m0
 
@@ -890,6 +911,12 @@ def _linear_precision_sets_for_module(
                 bf16_linears.update(expanded)
             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
                 mxfp8_linears.update(expanded)
+        elif (
+            isinstance(module, ParallelLMHead)
+            and getattr(module, "upcast_logits", False)
+            and module.weight.dtype == MXFP8_VALUE_DTYPE
+        ):
+            mxfp8_linears.add(name)
         elif isinstance(module, RoutedExperts) and isinstance(
             getattr(module, "quant_method", None),
             ML5_MXFP4_MOE_METHODS,
@@ -970,6 +997,10 @@ def prepare_ml5_weights(
                         qweight, qscale = quantize_weight_to_mxfp8(tensor, scale)
                         yield mapped_name, qweight
                         yield f"{layer}.weight_scale", qscale
+                    elif layer == "lm_head":
+                        qweight, qscale = quantize_weight_to_mxfp8(tensor)
+                        yield mapped_name, qweight
+                        yield f"{layer}.weight_scale", qscale
                     else:
                         pending_bf16[layer] = tensor.detach().to("cpu", copy=True)
                 continue
@@ -1020,6 +1051,12 @@ def prepare_ml5_weights(
 
         yield mapped_name, tensor
 
+    if envs.VLLM_ML5_ONLINE_MXFP8:
+        for layer in sorted(pending_bf16.keys() & mxfp8_linears):
+            qweight, qscale = quantize_weight_to_mxfp8(pending_bf16.pop(layer))
+            yield f"{layer}.weight", qweight
+            yield f"{layer}.weight_scale", qscale
+
     assert not pending_bf16, (
         f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"
     )
@@ -1052,16 +1089,24 @@ class MistralLarge5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        self.prompt_logprobs_chunk_size: int | None = None
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if get_pp_group().is_last_rank:
+            head_prefix = maybe_prefix(prefix, "lm_head")
+            head_method = self._get_lm_head_quant_method(vllm_config, head_prefix)
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "lm_head"),
+                prefix=head_prefix,
+                quant_method=head_method,
             )
+            if head_method is not None:
+                self.lm_head.upcast_logits = True
+                # Bound the temporary BF16 and FP32 logits during prompt scoring.
+                self.prompt_logprobs_chunk_size = 128
             if config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
             self.logits_processor = LogitsProcessor(
@@ -1075,6 +1120,31 @@ class MistralLarge5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+
+    def _get_lm_head_quant_method(
+        self, vllm_config: VllmConfig, prefix: str
+    ) -> LinearMethodBase | None:
+        use_mxfp8 = envs.VLLM_ML5_MXFP8_LM_HEAD
+        use_fp8 = envs.VLLM_ML5_FP8_LM_HEAD
+        if not (use_mxfp8 or use_fp8):
+            return None
+        if use_mxfp8 and use_fp8:
+            raise ValueError(
+                "Set only one of VLLM_ML5_MXFP8_LM_HEAD and VLLM_ML5_FP8_LM_HEAD"
+            )
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("ML5 online lm_head quantization requires TP=1")
+        if self.config.tie_word_embeddings:
+            raise ValueError("ML5 online lm_head quantization requires untied weights")
+        if getattr(vllm_config.speculative_config, "draft_lm_head_quantization", None):
+            raise ValueError("ML5 online lm_head quantization uses the shared MTP head")
+        if use_fp8:
+            return Fp8PtpcOnlineLinearMethod()
+        if not isinstance(self.quant_config, ModelOptMxFp8Config) or isinstance(
+            self.quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+        ):
+            raise ValueError("VLLM_ML5_MXFP8_LM_HEAD requires an MXFP8 checkpoint")
+        return build_linear_method(self.quant_config, "MXFP8", prefix)
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []
@@ -1251,6 +1321,10 @@ class MistralLarge5ForConditionalGeneration(
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+
+    @property
+    def prompt_logprobs_chunk_size(self) -> int | None:
+        return self.language_model.prompt_logprobs_chunk_size
 
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model

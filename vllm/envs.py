@@ -147,6 +147,9 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_MXFP8_FLASHINFER_PAD_M: Literal["0", "32"] = "0"
+    VLLM_ML5_ONLINE_MXFP8: bool = False
+    VLLM_ML5_MXFP8_LM_HEAD: bool = False
+    VLLM_ML5_FP8_LM_HEAD: bool = False
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -1359,6 +1362,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # On SM12x, set to 32 to pad small FlashInfer CUTLASS MXFP8 GEMMs to 32 rows.
     "VLLM_MXFP8_FLASHINFER_PAD_M": env_with_choices(
         "VLLM_MXFP8_FLASHINFER_PAD_M", "0", ["0", "32"]
+    ),
+    # Quantize unscaled ML5 projections to MXFP8 at load time (TP=1).
+    "VLLM_ML5_ONLINE_MXFP8": lambda: (
+        os.getenv("VLLM_ML5_ONLINE_MXFP8", "0").lower() in ("true", "1")
+    ),
+    # Select one format for the shared ML5 target and MTP lm_head (TP=1).
+    "VLLM_ML5_MXFP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_MXFP8_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_FP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_FP8_LM_HEAD", "0").lower() in ("true", "1")
     ),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;
