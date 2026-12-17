@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_LL_BF16_WARMUP_M_RANGE = range(1, 17)
+_LL_BF16_WARMUP_M_RANGE = range(2, 17)
 
 
 @contextmanager
@@ -149,6 +149,7 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
         is_available as is_ll_bf16_gemm_available,
     )
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        ll_bf16_gemm_c1_pdl_kernel,
         ll_bf16_gemm_kernel,
     )
 
@@ -163,6 +164,7 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
         return
 
     logger.info_once("Warming up ll_bf16 router GEMM kernels for shapes: %s.", shapes)
+    ll_bf16_gemm_c1_pdl_kernel.warmup(shapes=shapes, m_values=(1,))
     ll_bf16_gemm_kernel.warmup(
         shapes=shapes,
         m_values=_LL_BF16_WARMUP_M_RANGE,
