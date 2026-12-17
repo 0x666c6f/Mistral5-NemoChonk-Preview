@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kInt4Static16Asym,
     kInt4Static32,
     kInt4Static32Asym,
     pack_quantized_values_into_int32,
@@ -57,10 +58,12 @@ _PACK_FACTOR = 8
 # Experts are quantized in chunks of about this many values, which bounds the
 # staging when a full-precision layer is quantized at once.
 _MOE_QUANT_CHUNK_VALUES = 1 << 27
+# Range shrink factors tried per group by MSE-clipped asymmetric quantization.
+_MSE_CLIP_SHRINKS = (0.96, 0.92, 0.88, 0.84, 0.80, 0.76)
 
 
 def quantize_int4_per_group_asym(
-    weight: torch.Tensor, group_size: int
+    weight: torch.Tensor, group_size: int, mse_clip: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Asymmetric uint4 quantization of the rows of `weight` [N, K].
 
@@ -68,29 +71,51 @@ def quantize_int4_per_group_asym(
     weight dtype and the zero points [N, K // group_size] uint8, such that
     `(codes - zero_point) * scale` approximates `weight`. Each group's
     range is widened to include 0, so the zero point always fits in uint4.
+    With `mse_clip`, each group's range is also shrunk by the factor in
+    `_MSE_CLIP_SHRINKS` that minimizes its squared quantization error.
     """
     n, k = weight.shape
     groups = weight.float().view(n, k // group_size, group_size)
     w_min = groups.amin(dim=-1).clamp(max=0)
     w_max = groups.amax(dim=-1).clamp(min=0)
-    # Round against the stored scale, so the codes match what the kernel
-    # dequantizes.
-    scale = (
-        ((w_max - w_min) / _UINT4_MAX)
-        .clamp(min=torch.finfo(weight.dtype).tiny)
-        .to(weight.dtype)
-    )
-    scale_f = scale.float()
-    zero_point = (-w_min / scale_f).round().clamp(0, _UINT4_MAX)
-    codes = ((groups / scale_f.unsqueeze(-1)).round() + zero_point.unsqueeze(-1)).clamp(
-        0, _UINT4_MAX
-    )
+    tiny = torch.finfo(weight.dtype).tiny
+
+    def quantize(shrink: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Round against the stored scale, so the codes match what the kernel
+        # dequantizes.
+        scale = ((w_max - w_min) * shrink / _UINT4_MAX).clamp(min=tiny)
+        scale = scale.to(weight.dtype)
+        scale_f = scale.float()
+        zero_point = (-w_min * shrink / scale_f).round().clamp(0, _UINT4_MAX)
+        codes = (
+            (groups / scale_f.unsqueeze(-1)).round() + zero_point.unsqueeze(-1)
+        ).clamp(0, _UINT4_MAX)
+        return codes, scale, zero_point
+
+    def error(codes, scale, zero_point) -> torch.Tensor:
+        dequant = (codes - zero_point.unsqueeze(-1)) * scale.float().unsqueeze(-1)
+        return (dequant - groups).square().sum(dim=-1)
+
+    codes, scale, zero_point = quantize(1.0)
+    if mse_clip:
+        best = error(codes, scale, zero_point)
+        for shrink in _MSE_CLIP_SHRINKS:
+            c, s, z = quantize(shrink)
+            e = error(c, s, z)
+            better = e < best
+            best = torch.where(better, e, best)
+            codes = torch.where(better.unsqueeze(-1), c, codes)
+            scale = torch.where(better, s, scale)
+            zero_point = torch.where(better, z, zero_point)
     return codes.to(torch.uint8).view(n, k), scale, zero_point.to(torch.uint8)
 
 
 @torch.no_grad()
 def quantize_int4_to_mp_layout(
-    weight: torch.Tensor, group_size: int, chunk_rows: int = 8192
+    weight: torch.Tensor,
+    group_size: int,
+    chunk_rows: int = 8192,
+    mse_clip: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize `weight` [N, K] into the `MPLinearKernel` uint4 layout.
 
@@ -109,7 +134,7 @@ def quantize_int4_to_mp_layout(
     for start in range(0, n, chunk_rows):
         rows = slice(start, start + chunk_rows)
         codes, scales[rows], zero_points[rows] = quantize_int4_per_group_asym(
-            weight[rows], group_size
+            weight[rows], group_size, mse_clip
         )
         packed[rows] = pack_quantized_values_into_int32(
             codes.to(torch.int32), scalar_types.uint4, packed_dim=1
@@ -175,10 +200,26 @@ class Int4PerGroup32AsymLMHeadMethod(OnlineLMHeadMethodBase):
     n_align = _PACK_FACTOR
     k_align = group_size
 
+    def __init__(self, mse_clip: bool = False):
+        super().__init__()
+        self.mse_clip = mse_clip
+
     def quantize(
         self, weight: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return quantize_int4_to_mp_layout(weight, self.group_size)
+        return quantize_int4_to_mp_layout(
+            weight, self.group_size, mse_clip=self.mse_clip
+        )
+
+
+class Int4PerGroup16AsymLMHeadMethod(Int4PerGroup32AsymLMHeadMethod):
+    """Weight-only asymmetric uint4 linear method, one scale and zero point per
+    16 input channels."""
+
+    scheme = "int4_per_group_16_asym"
+    weight_quant_key = kInt4Static16Asym
+    group_size = 16
+    k_align = group_size
 
 
 class Int4PerGroup32OnlineMoEMethod(OnlineMoEMethodBase):
