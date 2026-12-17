@@ -27,6 +27,9 @@ from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
     is_available as is_ll_bf16_gemm_available,
 )
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    is_sm12x_supported as is_ll_bf16_sm12x_supported,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
@@ -63,6 +66,10 @@ from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
+)
+from vllm.third_party.flash_linear_attention.ops.index import (
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     _LAYER_NORM_FWD_KERNEL,
@@ -148,13 +155,26 @@ def _expand_householder_updates(
 
 
 @tensor_cache
-def _householder_step_offsets(
-    cu_seqlens: torch.Tensor, num_householder: int
-) -> torch.Tensor:
-    """Step offsets of the sequences once their tokens are expanded into
-    num_householder steps.
-    """
-    return cu_seqlens * num_householder
+def _householder_chunk_metadata(
+    cu_seqlens: torch.Tensor,
+    num_householder: int,
+    cu_seqlens_cpu: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    step_offsets = cu_seqlens * num_householder
+    if cu_seqlens_cpu is None:
+        return step_offsets, None, None
+
+    # Build the expanded chunk layout once per batch from the host offsets.
+    step_offsets_cpu = cu_seqlens_cpu * num_householder
+    return (
+        step_offsets,
+        async_tensor_h2d(
+            prepare_chunk_indices(step_offsets_cpu, FLA_CHUNK_SIZE), cu_seqlens.device
+        ),
+        async_tensor_h2d(
+            prepare_chunk_offsets(step_offsets_cpu, FLA_CHUNK_SIZE), cu_seqlens.device
+        ),
+    )
 
 
 def gated_delta_net_prefill(
@@ -165,6 +185,7 @@ def gated_delta_net_prefill(
     beta: torch.Tensor,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated DeltaNet over packed sequences: each token applies its decay, then
     its num_householder delta-rule updates, then reads the state with q.
@@ -180,6 +201,7 @@ def gated_delta_net_prefill(
         beta: [tokens, value_heads, num_householder] update strengths.
         initial_state: [sequences, value_heads, value_dim, key_dim].
         cu_seqlens: [sequences + 1] token offsets of the sequences.
+        cu_seqlens_cpu: Host copy of the token offsets for chunk metadata.
 
     Returns:
         The outputs, [tokens, value_heads, value_dim], and the final states,
@@ -187,6 +209,9 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
+    step_offsets, chunk_indices, chunk_offsets = _householder_chunk_metadata(
+        cu_seqlens, num_householder, cu_seqlens_cpu
+    )
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(
         q=q,
@@ -196,7 +221,9 @@ def gated_delta_net_prefill(
         beta=beta,
         initial_state=initial_state,
         output_final_state=True,
-        cu_seqlens=_householder_step_offsets(cu_seqlens, num_householder),
+        cu_seqlens=step_offsets,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
         use_qk_l2norm_in_kernel=True,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
@@ -755,6 +782,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and (
                 current_platform.is_device_capability((9, 0))
                 or current_platform.is_device_capability_family(100)
+                or is_ll_bf16_sm12x_supported()
             )
             and is_ll_bf16_gemm_available()
             and self.w_decay_beta.weight.dtype == torch.bfloat16
@@ -1519,6 +1547,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 beta,
                 initial_state,
                 prefill_starts,
+                cu_seqlens_cpu=metadata.prefill_query_start_loc_cpu,
             )
             output[num_decode_tokens:] = prefill_output
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
