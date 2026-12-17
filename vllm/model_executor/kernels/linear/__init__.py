@@ -1408,6 +1408,9 @@ def init_nvfp4_linear_kernel(
             force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
+        # A preference, not a requirement: auto-select if the user disabled it.
+        if force_kernel and force_kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
+            force_kernel = None
 
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
