@@ -3,17 +3,35 @@
 """Unit tests for vLLM-native Mistral Large 5 config, pattern, and weight mapping."""
 
 import copy
+import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
+from vllm.config import (
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import (
     QUANTIZATION_METHODS,
     get_quantization_config,
 )
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup32AsymLMHeadMethod,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_ml5_layer_specs,
@@ -30,7 +48,10 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
     prepare_ml5_weights,
     quantize_weight_to_mxfp8,
 )
-from vllm.models.mistral.mistral_large5.nvidia.mtp import map_ml5_mtp_weight_name
+from vllm.models.mistral.mistral_large5.nvidia.mtp import (
+    MistralLarge5MTP,
+    map_ml5_mtp_weight_name,
+)
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
     MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
@@ -38,10 +59,16 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
 )
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     drop_trunk_quantization_without_scales,
     get_mistral_large_5_mtp_config,
+)
+from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    maybe_share_target_embed,
+    share_target_lm_head,
 )
 
 ML5_FLASH_PATTERN = (
@@ -1351,3 +1378,121 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+@pytest.fixture
+def ml5_mtp_config(tmp_path: Path) -> VllmConfig:
+    params = _ml5_flash_params(with_vision=False)
+    params.update(dim=128, vocab_size=128, max_position_embeddings=128, max_seq_len=128)
+    params.pop("dtype")
+    params.pop("quantization")
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        config_format="mistral",
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+    )
+    parallel = ParallelConfig()
+    speculative = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=model_config,
+        target_parallel_config=parallel,
+    )
+    # The decoder blocks are unnecessary for checkpoint and head sharing tests.
+    assert speculative.draft_model_config is not None
+    speculative.draft_model_config.hf_config.num_hidden_layers = 0
+    config = VllmConfig()
+    config.model_config = model_config
+    config.speculative_config = speculative
+    return config
+
+
+class _FilterableWeights:
+    def __init__(self, weights: list[tuple[str, torch.Tensor]]):
+        self.weights = weights
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        raise AssertionError("Expected checkpoint filtering before iteration")
+
+    def filtered(self, predicate: Callable[[str], bool]):
+        return ((name, tensor) for name, tensor in self.weights if predicate(name))
+
+
+@pytest.mark.parametrize(
+    ("flag", "filtered"), [(None, False), ("0", False), ("1", False), ("1", True)]
+)
+def test_ml5_mtp_draft_head_loading_and_sharing(
+    ml5_mtp_config: VllmConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    dist_init,
+    flag: str | None,
+    filtered: bool,
+):
+    if flag is None:
+        monkeypatch.delenv("VLLM_ML5_MTP_INT4_HEAD", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ML5_MTP_INT4_HEAD", flag)
+    monkeypatch.setenv("VLLM_ML5_ONLINE_MXFP8", "1")
+    monkeypatch.setenv("VLLM_ML5_ONLINE_INT4", "0")
+    with (
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(current_platform.device_type),
+    ):
+        draft = initialize_model(ml5_mtp_config, model_class=MistralLarge5MTP)
+        target_head = ParallelLMHead(128, 128, params_dtype=torch.float8_e4m3fn)
+        target_inner = torch.nn.Module()
+        target_inner.embed_tokens = VocabParallelEmbedding(128, 128)
+
+    draft_head = draft.lm_head
+    method = draft_head.quant_method
+    enabled = flag == "1"
+    assert draft.has_own_lm_head is enabled
+    assert draft.is_checkpoint_tensor_used("output.weight") is enabled
+    if enabled:
+        assert type(method) is Int4PerGroup32AsymLMHeadMethod
+        assert method.group_size == 32
+        assert method.mse_clip is False
+        assert draft_head.weight.is_meta
+    else:
+        assert isinstance(method, UnquantizedEmbeddingMethod)
+
+    output = (1.0625 * torch.arange(16, dtype=torch.bfloat16)).repeat(128, 8)
+    target_head.weight.data.copy_(output.to(torch.float8_e4m3fn))
+    target_bytes = target_head.weight.detach().view(torch.uint8).clone()
+    if enabled:
+        with pytest.raises(ValueError, match="requires checkpoint output.weight"):
+            draft.load_weights(iter(()))
+        with pytest.raises(ValueError, match="requires BF16 output.weight"):
+            draft.load_weights(
+                iter([("output.weight", output.to(torch.float8_e4m3fn))])
+            )
+    weights = [
+        ("tok_embeddings.weight", torch.zeros_like(output)),
+        ("output.weight", output),
+        ("mtp_norm.weight", torch.ones(128, dtype=torch.bfloat16)),
+    ]
+    loaded = draft.load_weights(
+        _FilterableWeights(weights) if filtered else iter(weights)
+    )
+    assert loaded == {
+        "lm_head.weight",
+        "model.norm.weight",
+        "model.embed_tokens.weight",
+    }
+    torch.testing.assert_close(draft.model.norm.weight.cpu(), weights[-1][1])
+
+    if enabled:
+        assert method.kernel is not None
+        assert draft_head.weight.dtype == torch.int32
+        assert draft_head.weight.numel() < output.numel()
+        assert share_target_lm_head(draft, target_head, None) is None
+        assert draft.lm_head is draft_head
+    else:
+        assert share_target_lm_head(draft, target_head, None) is target_head
+        assert draft.lm_head is target_head
+    torch.testing.assert_close(target_head.weight.view(torch.uint8), target_bytes)
+
+    maybe_share_target_embed(draft, draft.model, target_inner)
+    assert draft.model.embed_tokens is target_inner.embed_tokens
