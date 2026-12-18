@@ -198,6 +198,8 @@ def gated_delta_net_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated DeltaNet over packed sequences: each token applies its decay, then
     its num_householder delta-rule updates, then reads the state with q.
@@ -214,6 +216,11 @@ def gated_delta_net_prefill(
         initial_state: [sequences, value_heads, value_dim, key_dim].
         cu_seqlens: [sequences + 1] token offsets of the sequences.
         cu_seqlens_cpu: Host copy of the token offsets for chunk metadata.
+        checkpoint_state: Contiguous [sequences, value_heads, value_dim, key_dim]
+            buffer; row `n` receives sequence `n`'s state after
+            `checkpoint_offsets[n]` tokens.
+        checkpoint_offsets: [sequences] token offsets, 0 for none; only
+            multiples of the 64-token chunk below the sequence length are stored.
 
     Returns:
         The outputs, [tokens, value_heads, value_dim], and the final states,
@@ -239,6 +246,11 @@ def gated_delta_net_prefill(
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
         use_qk_l2norm_in_kernel=packed_qk is None,
+        checkpoint_state=checkpoint_state,
+        # The kernel counts the expanded updates, num_householder per token.
+        checkpoint_offsets=None
+        if checkpoint_offsets is None
+        else checkpoint_offsets * num_householder,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
     return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
@@ -481,13 +493,15 @@ def gdp_prefill_checkpoint_alignment(
     """The token alignment of the align-mode prefix-cache checkpoints that the
     layer's prefill emits, or None to leave the scheduler splitting prefills at
     them. It is also the stride of the states the prefill emits: one chunk, as
-    cuDNN's stride must be a whole number of its 64-update chunks for any
-    Householder count.
+    cuDNN's stride, and FLA's checkpoint offsets, must be a whole number of
+    their 64-update chunks for any Householder count.
 
     It is not `get_mamba_prefill_checkpoint_grid`'s Mamba block: checkpoints sit
     on hash-block boundaries, which the chunk divides. A checkpoint off this
     grid is not taken, and the scheduler splits that prefill as before."""
-    if not vllm_config.cache_config.enable_prefix_caching or not prefills_in_cudnn:
+    if not vllm_config.cache_config.enable_prefix_caching or not (
+        prefills_in_cudnn or envs.VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT
+    ):
         return None
     return FLA_CHUNK_SIZE
 
@@ -1037,7 +1051,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self, mixed_qkv: torch.Tensor, decay: torch.Tensor, beta: torch.Tensor
     ) -> None:
         """Run cuDNN's prefill over the profile run's tokens, split into batches
-        of `_warmup_prefill_shapes`. The FLA prefill needs no warmup.
+        of `_warmup_prefill_shapes`. The FLA prefill needs a warmup only to
+        store checkpoints.
 
         cuDNN compiles a kernel per scheme that it picks from a batch's shape. The
         first prefill of a process with few long sequences ("chain") and the first
@@ -1053,7 +1068,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         The q, k and v are views of `mixed_qkv` as in `_forward_core`: the strides
         are part of cuDNN's graph.
         """
-        if not self.prefills_in_cudnn:
+        if not (self.prefills_in_cudnn or self._exports_checkpoints):
             return
         num_tokens = mixed_qkv.shape[0]
         _, state_dtype = self.get_state_dtype()
@@ -1066,6 +1081,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             mixed_qkv.dtype,
             state_dtype,
         )
+        if not self.prefills_in_cudnn:
+            self._warm_up_fla_checkpoint_prefill(
+                mixed_qkv, decay, beta, layer_key, state_dtype
+            )
+            return
         # A prefill that emits checkpoints runs other kernels.
         strides = (0, FLA_CHUNK_SIZE) if self._exports_checkpoints else (0,)
         shapes = [
@@ -1111,6 +1131,63 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 ),
             )
             _WARMED_UP_PREFILLS.add((layer_key, num_sequences, length, every_n_tokens))
+
+    def _warm_up_fla_checkpoint_prefill(
+        self,
+        mixed_qkv: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        layer_key: tuple[object, ...],
+        state_dtype: torch.dtype,
+    ) -> None:
+        """Autotune FLA's checkpoint-storing kernel variant, which the profile
+        run's prefill does not reach. Its autotune key holds no sequence length:
+        one two-chunk sequence with a checkpoint after the first chunk suffices,
+        once per layer dimensions."""
+        num_tokens = 2 * FLA_CHUNK_SIZE
+        key = (layer_key, 1, num_tokens, FLA_CHUNK_SIZE)
+        if key in _WARMED_UP_PREFILLS:
+            return
+        try:
+            if mixed_qkv.shape[0] < num_tokens:
+                mixed_qkv, decay, beta = (
+                    x.new_zeros(num_tokens, *x.shape[1:])
+                    for x in (mixed_qkv, decay, beta)
+                )
+            q, k, v = self._split_qkv(mixed_qkv[:num_tokens])
+            g, beta_values = self._gates(
+                decay[:num_tokens], self._beta_logits(beta[:num_tokens])
+            )
+            state = q.new_zeros(
+                1,
+                self.local_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+                dtype=state_dtype,
+            )
+            cu_seqlens_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
+            gated_delta_net_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta_values,
+                state,
+                cu_seqlens_cpu.to(q.device),
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                checkpoint_state=torch.empty_like(state),
+                checkpoint_offsets=torch.tensor(
+                    [FLA_CHUNK_SIZE], dtype=torch.int32, device=q.device
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "GDP FLA checkpoint prefill warmup failed for layer %s; the "
+                "first prefill may autotune its kernel.",
+                self.prefix,
+                exc_info=True,
+            )
+        _WARMED_UP_PREFILLS.add(key)
 
     def _metadata(self) -> GDNAttentionMetadata | None:
         metadata_map = get_forward_context().attn_metadata
@@ -1570,6 +1647,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             g, beta = self._gates(
                 decay[num_decode_tokens:], beta_logits[num_decode_tokens:]
             )
+            checkpoint = metadata.checkpoint if self._exports_checkpoints else None
+            checkpoint_state = prefill_checkpoints = prefill_offsets = None
+            if checkpoint is not None:
+                num_rows = checkpoint.checkpoint_offsets.shape[0]
+                checkpoint_state = ssm_state.new_empty(num_rows, *ssm_state.shape[1:])
+                # The prefill runs the trailing checkpoint rows.
+                first = num_rows - initial_state.shape[0]
+                prefill_checkpoints = checkpoint_state[first:]
+                prefill_offsets = checkpoint.checkpoint_offsets[first:]
             prefill_output, final_state = gated_delta_net_prefill(
                 q[num_decode_tokens:],
                 k[num_decode_tokens:],
@@ -1579,9 +1665,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 initial_state,
                 prefill_starts,
                 cu_seqlens_cpu=metadata.prefill_query_start_loc_cpu,
+                checkpoint_state=prefill_checkpoints,
+                checkpoint_offsets=prefill_offsets,
             )
             output[num_decode_tokens:] = prefill_output
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
+            if checkpoint is not None:
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=conv_input,
+                    conv_state=conv_state,
+                    cu_seqlens=query_start_loc,
+                    recurrent_checkpoint=checkpoint_state,
+                    recurrent_state=ssm_state,
+                )
 
     def forward(
         self,
