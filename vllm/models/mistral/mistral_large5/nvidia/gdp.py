@@ -1051,7 +1051,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self, mixed_qkv: torch.Tensor, decay: torch.Tensor, beta: torch.Tensor
     ) -> None:
         """Run cuDNN's prefill over the profile run's tokens, split into batches
-        of `_warmup_prefill_shapes`. The FLA prefill needs no warmup.
+        of `_warmup_prefill_shapes`. The FLA prefill needs a warmup only to
+        store checkpoints.
 
         cuDNN compiles a kernel per scheme that it picks from a batch's shape. The
         first prefill of a process with few long sequences ("chain") and the first
@@ -1067,7 +1068,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         The q, k and v are views of `mixed_qkv` as in `_forward_core`: the strides
         are part of cuDNN's graph.
         """
-        if not self.prefills_in_cudnn:
+        if not (self.prefills_in_cudnn or self._exports_checkpoints):
             return
         num_tokens = mixed_qkv.shape[0]
         _, state_dtype = self.get_state_dtype()
@@ -1080,6 +1081,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             mixed_qkv.dtype,
             state_dtype,
         )
+        if not self.prefills_in_cudnn:
+            self._warm_up_fla_checkpoint_prefill(
+                mixed_qkv, decay, beta, layer_key, state_dtype
+            )
+            return
         # A prefill that emits checkpoints runs other kernels.
         strides = (0, FLA_CHUNK_SIZE) if self._exports_checkpoints else (0,)
         shapes = [
@@ -1125,6 +1131,63 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 ),
             )
             _WARMED_UP_PREFILLS.add((layer_key, num_sequences, length, every_n_tokens))
+
+    def _warm_up_fla_checkpoint_prefill(
+        self,
+        mixed_qkv: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        layer_key: tuple[object, ...],
+        state_dtype: torch.dtype,
+    ) -> None:
+        """Autotune FLA's checkpoint-storing kernel variant, which the profile
+        run's prefill does not reach. Its autotune key holds no sequence length:
+        one two-chunk sequence with a checkpoint after the first chunk suffices,
+        once per layer dimensions."""
+        num_tokens = 2 * FLA_CHUNK_SIZE
+        key = (layer_key, 1, num_tokens, FLA_CHUNK_SIZE)
+        if key in _WARMED_UP_PREFILLS:
+            return
+        try:
+            if mixed_qkv.shape[0] < num_tokens:
+                mixed_qkv, decay, beta = (
+                    x.new_zeros(num_tokens, *x.shape[1:])
+                    for x in (mixed_qkv, decay, beta)
+                )
+            q, k, v = self._split_qkv(mixed_qkv[:num_tokens])
+            g, beta_values = self._gates(
+                decay[:num_tokens], self._beta_logits(beta[:num_tokens])
+            )
+            state = q.new_zeros(
+                1,
+                self.local_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+                dtype=state_dtype,
+            )
+            cu_seqlens_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
+            gated_delta_net_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta_values,
+                state,
+                cu_seqlens_cpu.to(q.device),
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                checkpoint_state=torch.empty_like(state),
+                checkpoint_offsets=torch.tensor(
+                    [FLA_CHUNK_SIZE], dtype=torch.int32, device=q.device
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "GDP FLA checkpoint prefill warmup failed for layer %s; the "
+                "first prefill may autotune its kernel.",
+                self.prefix,
+                exc_info=True,
+            )
+        _WARMED_UP_PREFILLS.add(key)
 
     def _metadata(self) -> GDNAttentionMetadata | None:
         metadata_map = get_forward_context().attn_metadata
