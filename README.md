@@ -119,19 +119,21 @@ Latest optimizations on top of the Pass 3 mix (INT4-g32, MTP=1). All numbers are
 | **Stacked L1+L2+L3+L4+L6+L7+L8, KV 8 GiB** | **77.50** (+24.7%) | 110.8 ms | **281.34** (+58.5%) | **3,452.4** (+20.0%) | **294/300** | **PASS** (9.8 s) |
 | **Stacked L1+L2+L3+L4+L6+L7+L8, production config** (KV 16 GiB, `--max-model-len 262144`, `--max-num-seqs 16`) | **73.20** (+17.7%), Spark A; **75.94** Spark B | 93.1 ms | **281.44** (+58.5%), Spark A; **288.51** Spark B | **3,599.4** (+25.1%), Spark A; **3,727.4** Spark B | **292/300** | **PASS** (10.2 s) |
 
-Per-lead results below are each lead alone on top of the baseline (KV 8 GiB).
+### Kept
 
-| Lead | Change | c1 tok/s | c8 tok/s | Prefill tok/s | GSM8K-300 | Needle 35K | Status |
+L1–L8 were evaluated individually against the KV 8 GiB baseline. L5 is a diagnostic finding. The combo uses a separate same-session Spark B production reference (81.53 c1 / 293.38 c8 tok/s).
+
+| Lead | Change | c1 tok/s | c8 tok/s | Prefill tok/s | GSM8K-300 | Needle 35K | Reason |
 | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
-| L1 | Draft vocabulary shortlist (32K) | 65.73 (+5.7%) | 185.33 (+4.4%) | 3,353.6 | 293/300 | PASS | accepted |
-| L2 | Skip MTP draft compute on never-sampled rows | 63.74 (+2.5%) | 185.55 (+4.5%) | 3,398.8 (+18.1%) | 295/300 | PASS | accepted |
-| L3 | Fuse GDP decode gate kernels | 63.91 | 184.38 | 2,422.7 | 293/300 | PASS | accepted (≈ −1.1% c1 / −1.4% c8 time per step) |
-| L4 | GDP prefill zero-copy + conv-pack fusion | 60.95 | 176.96 | 3,589.5 (+24.8%) | 293/300 | PASS (10.0 s) | accepted (prefill) |
+| L1 | Draft vocabulary shortlist (32K) | 65.73 (+5.7%) | 185.33 (+4.4%) | 3,353.6 | 293/300 | PASS | Smaller draft projection improves both rates |
+| L2 | Skip MTP draft compute on never-sampled rows | 63.74 (+2.5%) | 185.55 (+4.5%) | 3,398.8 (+18.1%) | 295/300 | PASS | Skipping unused rows improves prefill and decode |
+| L3 | Fuse GDP decode gate kernels | 63.91 | 184.38 | 2,422.7 | 293/300 | PASS | Lower step time (≈ −1.1% c1 / −1.4% c8 time per step) |
+| L4 | GDP prefill zero-copy + conv-pack fusion | 60.95 | 176.96 | 3,589.5 (+24.8%) | 293/300 | PASS (10.0 s) | Faster prefill |
 | L5 | Diagnose INT4 P2→P3 KV/Mamba kernel slowdown | — | P2 flags 181.85 vs P3 flags 182.12 | — | — | — | no code change: caused by host swap pressure on one node |
-| L6 | 3-bit (`fp3`) routed experts, Hadamard 64 | 66.30 (+6.6%) | 206.25 (+16.2%) | 3,230.3 | 292/300 | PASS | accepted |
-| L7 | Activation-sparse W2 read (87.7% exact zeros after ReLU²) | 70.05 (+12.7%) | 238.73 (+34.5%) | 3,383.4 | 293/300 | PASS | accepted (+23.1 GiB RAM) |
-| L8 | Adaptive top-k routed experts | 64.86 (+4.3%) | 204.19 (+15.0%) | 2,866.3 | 293/300 | PASS | accepted |
-| L9 | MTP head distillation | 62.30 | 183.96 | 3,479.2 | not run | not run | experimental, not enabled |
+| L6 | 3-bit (`fp3`) routed experts, Hadamard 64 | 66.30 (+6.6%) | 206.25 (+16.2%) | 3,230.3 | 292/300 | PASS | Higher throughput at both concurrencies |
+| L7 | Activation-sparse W2 read (87.7% exact zeros after ReLU²) | 70.05 (+12.7%) | 238.73 (+34.5%) | 3,383.4 | 293/300 | PASS | Faster decode (+23.1 GiB RAM) |
+| L8 | Adaptive top-k routed experts | 64.86 (+4.3%) | 204.19 (+15.0%) | 2,866.3 | 293/300 | PASS | Fewer routed experts improve decode |
+| Combo | Q2 single + `union_40704` | 84.28 (+3.37%) | 299.48 (+2.08%) | 3,563.7 (cold) | 293/300 | PASS | Both gains exceed the reference spread |
 
 ### Weight-preserving optimizations
 
@@ -155,9 +157,31 @@ These leads change the computation of the target model (weight precision or numb
 
 `VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. The distillation pipeline (branches [`lead/L9`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L9) and [`lead/L9-long`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L9-long), not merged into `main`) was evaluated both on a 10,032-token smoke set (c1 62.30 tok/s, acceptance 0.5485) and on a longer `ep1` run; neither produced a gain beyond run-to-run noise, so L9 is rejected and not enabled.
 
-### Other rejected leads
+### Rejected / tried
 
-In addition to L9 and the earlier Pass 0–3 rejections above (MTP=2/3 on our suite, `num_speculative_tokens_per_batch_size`, `sm121_v3`), we also rejected: NVFP4 trunk quantization, BF16 KV cache, 1M context as a speed optimization, and chunked prefill `--max-num-batched-tokens 512` (see follow-up leads below).
+Throughput pairs are c1 / c8 in tok/s. Rows without figures lack a comparable measurement in the available records.
+
+| Trial | Decision and evidence |
+| --- | --- |
+| L9 MTP distillation | Smoke run 62.30 / 183.96, prefill 3,479.2. On `lead/L9-long` (`fc726a9`), ep1 reached 81.805 / 304.945 vs 81.295 / 298.50. Both gains fell within baseline spread (2.09 / 6.86). |
+| MTP=2 / MTP=3 | Slower than MTP=1 on this suite. INT4 reached 57.76 / 162.57 and 51.77 / 146.87. The 8-bit profile reached 46.65 / 146.34 and 45.36 / 138.11. |
+| `num_speculative_tokens_per_batch_size` | Disabling MTP at higher concurrency cut c8 from 182.80 to 162.89 on INT4 and 160.91 to 141.86 on 8-bit. |
+| `sm121_v3` | No consistent improvement over v2 at 60.43 / 179.22 on INT4 and 48.46 / 163.17 on 8-bit. |
+| Small / 16-row GEMMs | No documented decode advantage over the retained kernels. |
+| W4A8 / MXFP8 prefill | No documented prefill gain over the selected path. |
+| Removing `KEEP_ATTN` / `KEEP_LATENT` | Retained MXFP8 for attention and latent projections. No verified benefit from quantizing them further. |
+| Fusing routed activation into W1 | No demonstrated advantage over the separate Triton activation. |
+| c8 coalescing | No verified aggregate throughput gain. |
+| SparseMQA final kernel | No demonstrated speedup for the final kernel. The fused MTP draft graph remains enabled in the optimized profile. |
+| NVFP4 trunk | No verified advantage over the INT4-g32 hybrid trunk. |
+| BF16 KV | No documented speed benefit to justify the extra cache memory. |
+| Atlas | AGPL licensing rules out reuse in this fork. |
+| Q2 dual (3.5 / 7.5) | 83.69 / 299.33, but 41 required-set misses vs 1 for single over 2,048 positions in the standalone audit. |
+| [`sojufx_32k`](docs/lead2-shortlists-results.md) | 78.05 / 292.36. c1 fell below the 78.79 reference. |
+| `merged_32k` | 78.495 / 294.04. c1 also fell below reference. |
+| `first65536` | Alone, 80.13 / 296.44 qualified at c8. With Q2 single, 82.18 (+0.79%) / 295.27 (+0.65%) missed the 2% threshold at both loads. |
+| `ctx-1m` | No reliable speed gain at 80.51 / 289.32. Needle 1M passed at 1,047,988 tokens with 764.52 s TTFT. |
+| Chunked prefill 512 | Mixed ITL p99 improved from 1,045 to 150 ms, but p95 rose from 33 to 139 ms. Cold prefill fell 45% and decode fell to 78.76 / 296.57 from 81.81 / 300.32. |
 
 ### Follow-up leads (Spark B single-node evaluations)
 
@@ -177,6 +201,8 @@ All follow-up leads below were measured on Spark B (GB10, production config: 16 
 
 #### Combined lead: Q2 `single` + draft shortlist ([`lead/combo-q2single-shortlist`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/combo-q2single-shortlist), `bc5b3cb`)
 
+**Merged into `main`, opt-in and off by default.** The recommended pairing is the single Q2 target screen with the [union draft shortlist](docs/gb10-results/shortlist_union_40704.json) (SHA-256 `b1cf433d204e678be04f04211460acbc8768e2704fb5efee2e42f992ab6c9ebe`). The [combo audit](docs/combo-q2-shortlist-results.md) recorded 0 argmax misses and 2 required-set misses in 2,048 positions.
+
 Measured in a single session on Spark B (2 consecutive `nc_opt_bench.py` runs per config, fresh server per config):
 
 | Configuration | c1 tok/s (mean / spread) | Δ c1 | c8 tok/s (mean / spread) | Δ c8 | Cold prefill (run 1) | GSM8K-300 | Needle 35K | Q2 audit (2,048 pos) | Verdict |
@@ -192,7 +218,20 @@ Measured in a single session on Spark B (2 consecutive `nc_opt_bench.py` runs pe
 Add these to the Pass 3 INT4-g32 environment (Quick start below). Every flag defaults to off, so the Pass 3 behavior is unchanged when they are unset.
 
 ```bash
-export VLLM_ML5_MTP_HEAD_SHORTLIST=/path/to/docs/gb10-results/shortlist_32k.json   # L1 (unset to disable)
+# Recommended combo. Run from the repository root.
+# Point this at the --q2-out artifact from tools/ml5_q2_head_bench.py.
+export VLLM_ML5_Q2_HEAD=/path/to/q2-head-int4-g64-v1.pt
+export VLLM_ML5_Q2_HEAD_DUAL=0
+export VLLM_ML5_Q2_HEAD_MARGIN=10.0
+export VLLM_ML5_Q2_HEAD_CAP=512
+export VLLM_ML5_Q2_HEAD_AUDIT=0
+export VLLM_ML5_MTP_HEAD_SHORTLIST=docs/gb10-results/shortlist_union_40704.json
+
+# To restore the production reference, uncomment both lines below.
+# unset VLLM_ML5_Q2_HEAD
+# export VLLM_ML5_MTP_HEAD_SHORTLIST=docs/gb10-results/shortlist_32k.json
+# To disable draft shortlisting entirely, unset VLLM_ML5_MTP_HEAD_SHORTLIST.
+
 export VLLM_ML5_MTP_SLICE_ROWS=1                 # L2
 export VLLM_ML5_GDP_DECODE_FUSE_GATES=1          # L3
 export VLLM_ML5_GDP_PREFILL_ZERO_COPY=1          # L4
