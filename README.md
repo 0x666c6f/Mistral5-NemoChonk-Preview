@@ -1,29 +1,29 @@
 # Mistral 5 NemoChonk-Nano on NVIDIA DGX Spark (GB10, sm_121) — optimized vLLM
 
-This fork of [mistral/Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) makes **Mistral 5 Nano (NemoChonk-Nano, 95B-A7B)** run fast on a **single NVIDIA DGX Spark** (GB10 Grace Blackwell, compute capability \`sm_121\`, 128 GB unified memory, 273 GB/s). It starts from the **official Mistral MXFP4 checkpoint** — no repacked or requantized weights — and adds opt-in GB10 kernel fixes, online quantization profiles and latency fixes on top of the reference vLLM engine.
+This fork of [mistral/Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) makes **Mistral 5 Nano (NemoChonk-Nano, 95B-A7B)** run fast on a **single NVIDIA DGX Spark** (GB10 Grace Blackwell, compute capability `sm_121`, 128 GB unified memory, 273 GB/s). It starts from the **official Mistral MXFP4 checkpoint** — no repacked or requantized weights — and adds opt-in GB10 kernel fixes, online quantization profiles and latency fixes on top of the reference vLLM engine.
 
-The upstream engine targets Hopper (\`sm_90\`) and datacenter Blackwell (\`sm_100\`/\`sm_103\`). GB10 is \`sm_121\`: it has no \`tcgen05\`, so the datacenter Blackwell MoE kernels cannot run. Like the community recipes below, this fork routes GB10 through the Hopper-style **Humming** kernels, then optimizes that path.
+The upstream engine targets Hopper (`sm_90`) and datacenter Blackwell (`sm_100`/`sm_103`). GB10 is `sm_121`: it has no `tcgen05`, so the datacenter Blackwell MoE kernels cannot run. Like the community recipes below, this fork routes GB10 through the Hopper-style **Humming** kernels, then optimizes that path.
 
-The full cumulative stack (Pass 0 → Pass 3, fork PRs [#1](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/1)–[#19](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/19)) is merged into \`main\`. All optimizations are **opt-in environment flags**; with none of them set, behavior is unchanged.
+The full cumulative stack (Pass 0 → Pass 3, fork PRs [#1](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/1)–[#19](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/19)) is merged into `main`. All optimizations are **opt-in environment flags**; with none of them set, behavior is unchanged.
 
 ## TL;DR
 
 All numbers below: **one DGX Spark**, official MXFP4 checkpoint, MTP speculative decoding with **1** speculative token unless stated otherwise.
 
-### Our benchmark suite (\`nc_opt_bench.py\`, end-to-end tok/s including TTFT)
+### Our benchmark suite (`nc_opt_bench.py`, end-to-end tok/s including TTFT)
 
 | Configuration | c1 tok/s | c1 TTFT | c8 aggregate tok/s | Prefill tok/s (~6.7–6.9K tokens) | 6.9K-token prefill (profiled) | Needle 17K |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| Stock baseline (Pass 0 base, \`sm_121\` support only) | 19.74 | — | 91.61 | 2,178.6 | — | — |
+| Stock baseline (Pass 0 base, `sm_121` support only) | 19.74 | — | 91.61 | 2,178.6 | — | — |
 | **INT4-g32, Pass 3 mix** | **62.57** (3.17×) | **118.6 ms** | **180.04** (1.97×) | **3,138.5** | **1.982 s** | PASS (7.53 s) |
 | INT4-g32, Pass 2 mix (best decode) | 63.58 (3.22×) | 121.9 ms | 182.80 (2.00×) | 3,075.9 | 2.180 s | PASS (7.45 s) |
-| **8-bit (MXFP8 trunk + FP8 target \`lm_head\` + INT4 MTP draft head), Pass 3 mix** | **48.72** (2.47×) | **145.6 ms** | **163.93** (1.79×) | **3,307.8** | **1.941 s** | PASS (7.60 s) |
-| TensorFold \`feat/mistral5\` (native MXFP4, MTP-3 built-in), same suite | 38.14 | 151.0 ms | 117.20 | 2,428.6 | — | — |
+| **8-bit (MXFP8 trunk + FP8 target `lm_head` + INT4 MTP draft head), Pass 3 mix** | **48.72** (2.47×) | **145.6 ms** | **163.93** (1.79×) | **3,307.8** | **1.941 s** | PASS (7.60 s) |
+| TensorFold `feat/mistral5` (native MXFP4, MTP-3 built-in), same suite | 38.14 | 151.0 ms | 117.20 | 2,428.6 | — | — |
 
 - Pass 3 trades about 1–1.5% of decode throughput for a much faster prefill (6.9K prefill 2.180 s → 1.982 s on INT4, 2.135 s → 1.941 s on 8-bit) and a lower c1 TTFT. Use Pass 2 mix if you only care about decode.
 - Every mix passed the quality gates (math, strict JSON, Python, tool calling) and the 17K-token needle test.
 
-### Same benchmark script as tonyd2wild (\`bench_categories_mistral.py\`, 24 prompts, temperature 0, decode-only median, MTP=3)
+### Same benchmark script as tonyd2wild (`bench_categories_mistral.py`, 24 prompts, temperature 0, decode-only median, MTP=3)
 
 | Configuration | c1 decode median tok/s | c1 TTFT median | c4 aggregate tok/s | c1 auto score |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,10 +37,10 @@ The three summary documents used by tonyd2wild's script are not published in the
 
 ## Methodology
 
-- **Our suite** (\`nc_opt_bench.py\`): temperature 0 (greedy), \`reasoning_effort=low\`. c1 = 4 prompts × 256 generated tokens, one at a time; c8 = 8 concurrent requests × 256 tokens. Throughput is **end-to-end**: \`completion_tokens / total wall time\`, **TTFT included**. Prefill throughput is measured on a ~6.5–6.9K-token prompt; the "6.9K-token prefill" column is the profiled run (6,922 prompt tokens). Quality gates: math, strict JSON, Python code, tool calling; plus a 17K-token needle-in-a-haystack retrieval test on the mixes.
-- **Server settings**: MTP=1 (\`--speculative-config '{"method":"mtp","num_speculative_tokens":1}'\`), \`--kv-cache-memory-bytes 8G\`, \`--max-num-batched-tokens 8192\`, \`--max-model-len 32768\`, \`--max-num-seqs 8\`. Every run was profiled with NVIDIA Nsight Systems (\`nsys\`) to confirm which kernels actually ran (Humming linear/MoE kernels, fused GDP decode, etc.).
-- **Why numbers differ from decode-only reports**: tonyd2wild reports the median over 24 prompts of \`(completion_tokens − 1) / (t_end − t_first_token)\`, i.e. **decode only, TTFT excluded**, with up to 600 tokens per answer and MTP=3. Longer answers and higher MTP acceptance on their prompt mix (~45% vs ~30% on our 4 short prompts) raise decode-only tok/s. That is why the same INT4 build shows 62.57 tok/s on our suite and 77.8 tok/s on theirs. Compare numbers only within the same protocol.
-- **TensorFold** row: \`davidkinnes/TensorFold\` branch \`feat/mistral5\` @ \`152b6032\` plus the GB10 patches from \`davidkinnes/NemoChonk-Nano-95B-DGX-Spark\`, official MXFP4 checkpoint, run on the same suite. Upstream TensorFold had not merged NemoChonk support at the time of the test.
+- **Our suite** (`nc_opt_bench.py`): temperature 0 (greedy), `reasoning_effort=low`. c1 = 4 prompts × 256 generated tokens, one at a time; c8 = 8 concurrent requests × 256 tokens. Throughput is **end-to-end**: `completion_tokens / total wall time`, **TTFT included**. Prefill throughput is measured on a ~6.5–6.9K-token prompt; the "6.9K-token prefill" column is the profiled run (6,922 prompt tokens). Quality gates: math, strict JSON, Python code, tool calling; plus a 17K-token needle-in-a-haystack retrieval test on the mixes.
+- **Server settings**: MTP=1 (`--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`), `--kv-cache-memory-bytes 8G`, `--max-num-batched-tokens 8192`, `--max-model-len 32768`, `--max-num-seqs 8`. Every run was profiled with NVIDIA Nsight Systems (`nsys`) to confirm which kernels actually ran (Humming linear/MoE kernels, fused GDP decode, etc.).
+- **Why numbers differ from decode-only reports**: tonyd2wild reports the median over 24 prompts of `(completion_tokens − 1) / (t_end − t_first_token)`, i.e. **decode only, TTFT excluded**, with up to 600 tokens per answer and MTP=3. Longer answers and higher MTP acceptance on their prompt mix (~45% vs ~30% on our 4 short prompts) raise decode-only tok/s. That is why the same INT4 build shows 62.57 tok/s on our suite and 77.8 tok/s on theirs. Compare numbers only within the same protocol.
+- **TensorFold** row: `davidkinnes/TensorFold` branch `feat/mistral5` @ `152b6032` plus the GB10 patches from `davidkinnes/NemoChonk-Nano-95B-DGX-Spark`, official MXFP4 checkpoint, run on the same suite. Upstream TensorFold had not merged NemoChonk support at the time of the test.
 
 ## What we changed
 
@@ -48,24 +48,24 @@ One line per fork PR. Each change is opt-in unless noted.
 
 | PR | Change |
 | --- | --- |
-| [#1](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/1) | \`feat(gb10): enable sm_121 support for Mistral 5 NemoChonk\` — base GB10 support |
-| [#2](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/2) | Allow \`draft_lm_head_quantization\` with an fp32 \`head_dtype\`, and pad MTP draft batches so the lm_head runs as a GEMM instead of a GEMV |
-| [#3](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/3) | Opt-in small-batch FlashInfer MXFP8 padding on SM12x (\`VLLM_MXFP8_FLASHINFER_PAD_M\`) |
+| [#1](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/1) | `feat(gb10): enable sm_121 support for Mistral 5 NemoChonk` — base GB10 support |
+| [#2](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/2) | Allow `draft_lm_head_quantization` with an fp32 `head_dtype`, and pad MTP draft batches so the lm_head runs as a GEMM instead of a GEMV |
+| [#3](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/3) | Opt-in small-batch FlashInfer MXFP8 padding on SM12x (`VLLM_MXFP8_FLASHINFER_PAD_M`) |
 | [#4](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/4) | Remove a host-device sync in GDP prefill and enable sm12x BF16 projections |
-| [#5](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/5) | Bit-exact Triton clamped ReLU² MoE activation (\`VLLM_ML5_FAST_MOE_ACT\`) and fused MTP draft CUDA graph for SparseMQA |
+| [#5](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/5) | Bit-exact Triton clamped ReLU² MoE activation (`VLLM_ML5_FAST_MOE_ACT`) and fused MTP draft CUDA graph for SparseMQA |
 | [#6](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/6) | Opt-in online MXFP8 trunk and 8-bit lm_head (MXFP8 or FP8) |
 | [#7](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/7) | Opt-in online INT4-g32/g16 MSE-clipped hybrid trunk with selective MXFP8 retention (attention, latent projections) |
-| [#8](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/8) | **Pass 0 mix**: #1–#7 integrated, profiles behind \`vllm.envs\` |
-| [#9](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/9) | Humming MXFP8 tile fix for \`sm_121\` register spills (\`VLLM_ML5_HUMMING_MXFP8_TILE_FIX\`) |
-| [#10](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/10) | Fuse the three Householder updates of GDP decode on SM121 (\`VLLM_ML5_FAST_GDP_DECODE\`) |
-| [#11](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/11) | SM121 Humming MoE tuning presets for the routed experts (\`VLLM_ML5_HUMMING_MOE_TUNE=sm121_v1/sm121_v2\`) |
+| [#8](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/8) | **Pass 0 mix**: #1–#7 integrated, profiles behind `vllm.envs` |
+| [#9](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/9) | Humming MXFP8 tile fix for `sm_121` register spills (`VLLM_ML5_HUMMING_MXFP8_TILE_FIX`) |
+| [#10](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/10) | Fuse the three Householder updates of GDP decode on SM121 (`VLLM_ML5_FAST_GDP_DECODE`) |
+| [#11](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/11) | SM121 Humming MoE tuning presets for the routed experts (`VLLM_ML5_HUMMING_MOE_TUNE=sm121_v1/sm121_v2`) |
 | [#12](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/12) | **Pass 1 mix** |
-| [#13](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/13) | Cache \`_build_drop_info\` in the Tekken streaming parser (\`VLLM_PARSER_DROP_INFO_CACHE\`): −63% c1 TTFT, −73% c8 TTFT; a pure-CPU fix that benefits all Mistral/Tekken users, not only GB10 |
-| [#14](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/14) | Opt-in INT4-g32 draft \`lm_head\` for MTP while the target keeps its FP8 head (\`VLLM_ML5_MTP_INT4_HEAD\`) |
-| [#15](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/15) | Fused Triton Q/K L2-norm and Householder pack for GDP prefill (\`VLLM_ML5_GDP_PREFILL_PACK_QK\`) |
+| [#13](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/13) | Cache `_build_drop_info` in the Tekken streaming parser (`VLLM_PARSER_DROP_INFO_CACHE`): −63% c1 TTFT, −73% c8 TTFT; a pure-CPU fix that benefits all Mistral/Tekken users, not only GB10 |
+| [#14](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/14) | Opt-in INT4-g32 draft `lm_head` for MTP while the target keeps its FP8 head (`VLLM_ML5_MTP_INT4_HEAD`) |
+| [#15](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/15) | Fused Triton Q/K L2-norm and Householder pack for GDP prefill (`VLLM_ML5_GDP_PREFILL_PACK_QK`) |
 | [#16](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/16) | **Pass 2 mix** (best decode: 63.58 c1 / 182.80 c8) |
-| [#17](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/17) | FLA-path prefill checkpoints + startup warmup for GDP (\`VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT\`): removes the forced 2-chunk split of long prefills |
-| [#18](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/18) | Compact Householder Q/O in GDP FLA prefill (\`VLLM_ML5_GDP_PREFILL_FUSE\`): stop computing and discarding 2 of 3 Q/O rows |
+| [#17](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/17) | FLA-path prefill checkpoints + startup warmup for GDP (`VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT`): removes the forced 2-chunk split of long prefills |
+| [#18](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/18) | Compact Householder Q/O in GDP FLA prefill (`VLLM_ML5_GDP_PREFILL_FUSE`): stop computing and discarding 2 of 3 Q/O rows |
 | [#19](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/19) | **Pass 3 mix** (final) |
 
 ### Progress by pass (our suite)
@@ -81,16 +81,16 @@ One line per fork PR. Each change is opt-in unless noted.
 ### What didn't help
 
 - **MTP=2 / MTP=3 on our suite**: slower than MTP=1 on both profiles. INT4: 57.76 c1 / 162.57 c8 (MTP=2), 51.77 / 146.87 (MTP=3). 8-bit: 46.65 / 146.34 (MTP=2), 45.36 / 138.11 (MTP=3). MTP=3 does help on tonyd2wild's longer-prompt, decode-only suite (see table above).
-- **Per-batch-size speculative tokens** (\`num_speculative_tokens_per_batch_size\`, disabling MTP at c4–c8): c8 dropped from 182.80 to 162.89 tok/s (INT4) and from 160.91 to 141.86 tok/s (8-bit).
-- **\`sm121_v3\` Humming MoE tile** (tuned for c8): neutral to slightly slower (INT4 60.43 c1 / 179.22 c8; 8-bit 48.46 / 163.17). \`sm121_v2\` kept.
+- **Per-batch-size speculative tokens** (`num_speculative_tokens_per_batch_size`, disabling MTP at c4–c8): c8 dropped from 182.80 to 162.89 tok/s (INT4) and from 160.91 to 141.86 tok/s (8-bit).
+- **`sm121_v3` Humming MoE tile** (tuned for c8): neutral to slightly slower (INT4 60.43 c1 / 179.22 c8; 8-bit 48.46 / 163.17). `sm121_v2` kept.
 
 ## Quick start
 
 Build this fork from source as described in the upstream instructions below ([Install](#install)), then launch one of the two profiles.
 
-Common settings for both profiles (force the Humming kernels, which are the fast path on \`sm_121\`; the FlashInfer/CUTLASS MXFP8 and Marlin kernels are much slower there):
+Common settings for both profiles (force the Humming kernels, which are the fast path on `sm_121`; the FlashInfer/CUTLASS MXFP8 and Marlin kernels are much slower there):
 
-\`\`\`bash
+```bash
 export VLLM_DISABLED_KERNELS=FlashInferCutedslMxfp8LinearKernel,FlashInferCutlassMxfp8LinearKernel,MarlinMxfp8LinearKernel,B12xMxfp8LinearKernel,EmulationMxfp8LinearKernel,B12xNvFp4W4A16LinearKernel,FlashInferCuteDslNvFp4W4A16LinearKernel,MarlinNvFp4LinearKernel,MarlinLinearKernel,ConchLinearKernel,CutlassW4A8LinearKernel,MacheteLinearKernel
 
 # Pass 3 optimizations (both profiles)
@@ -102,11 +102,11 @@ export VLLM_PARSER_DROP_INFO_CACHE=1
 export VLLM_ML5_GDP_PREFILL_PACK_QK=1
 export VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT=1
 export VLLM_ML5_GDP_PREFILL_FUSE=1
-\`\`\`
+```
 
 ### Profile A — INT4-g32 hybrid (fastest)
 
-\`\`\`bash
+```bash
 export VLLM_ML5_ONLINE_INT4=1
 export VLLM_ML5_INT4_LM_HEAD=1
 export VLLM_ML5_INT4_GROUP_SIZE=32
@@ -120,11 +120,11 @@ vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --max-model-len 32768 --max-num-seqs 8 --mm-encoder-attn-backend TORCH_SDPA \
   --kv-cache-memory-bytes 8G --max-num-batched-tokens 8192 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
-\`\`\`
+```
 
 ### Profile B — 8-bit (MXFP8 trunk, FP8 target head, INT4 MTP draft head)
 
-\`\`\`bash
+```bash
 unset VLLM_ML5_ONLINE_INT4 VLLM_ML5_INT4_LM_HEAD VLLM_ML5_INT4_MSE_CLIP VLLM_ML5_KEEP_ATTN VLLM_ML5_KEEP_LATENT
 export VLLM_ML5_ONLINE_MXFP8=1
 export VLLM_ML5_FP8_LM_HEAD=1
@@ -136,19 +136,19 @@ vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --max-model-len 32768 --max-num-seqs 8 --mm-encoder-attn-backend TORCH_SDPA \
   --kv-cache-memory-bytes 8G --max-num-batched-tokens 8192 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
-\`\`\`
+```
 
-Point \`vllm serve\` at your local checkpoint directory if you downloaded the weights from Mistral directly (Mistral consolidated format). For tonyd2wild's protocol, use \`"num_speculative_tokens":3\`.
+Point `vllm serve` at your local checkpoint directory if you downloaded the weights from Mistral directly (Mistral consolidated format). For tonyd2wild's protocol, use `"num_speculative_tokens":3`.
 
 ## Credits and related work
 
 This work builds on and was benchmarked against community efforts to run NemoChonk-Nano on DGX Spark:
 
-- [tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (Tech2Wild): hybrid INT4-g32 trunk, Triton MoE activation, fused MTP CUDA graph, and the \`bench_categories_mistral.py\` benchmark used above.
-- [sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark): \`sm_121\` patches and the FP8 \`lm_head\`.
+- [tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (Tech2Wild): hybrid INT4-g32 trunk, Triton MoE activation, fused MTP CUDA graph, and the `bench_categories_mistral.py` benchmark used above.
+- [sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark): `sm_121` patches and the FP8 `lm_head`.
 - [benjaminpetit/nemochonk-gb10](https://github.com/benjaminpetit/nemochonk-gb10): early GB10 work on NemoChonk.
 - basecampbernie: MXFP4 + MTP=3 runs on a single DGX Spark.
-- dkpeall / ashxhart and the \`davidkinnes/TensorFold\` \`feat/mistral5\` branch: native NemoChonk-Nano support in TensorFold, benchmarked above.
+- dkpeall / ashxhart and the `davidkinnes/TensorFold` `feat/mistral5` branch: native NemoChonk-Nano support in TensorFold, benchmarked above.
 
 Parts of the Pass 0 mix were adapted from the tonyd2wild and sojufx repositories (Apache-2.0).
 
