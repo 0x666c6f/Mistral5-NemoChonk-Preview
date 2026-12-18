@@ -227,6 +227,12 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_ML5_MOE_ADAPTIVE_TOPK: bool = False
+    VLLM_ML5_MOE_TOPK_MIN: int = 6
+    VLLM_ML5_MOE_TOPK_CUM_MASS: float = 0.90
+    VLLM_ML5_MOE_TOPK_WEIGHT_THRESH: float = 0.0
+    VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS: str = "0,1,27"
+    VLLM_ML5_MOE_STATIC_TOPK: int = 0
     VLLM_ML5_FAST_MOE_ACT: bool = False
     VLLM_ML5_SPARSE_W2: bool = False
     VLLM_ML5_FAST_GDP_DECODE: bool = False
@@ -1838,6 +1844,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
+    # Prune ML5 routes without changing the configured expert count per token.
+    "VLLM_ML5_MOE_ADAPTIVE_TOPK": lambda: maybe_convert_bool(
+        os.getenv("VLLM_ML5_MOE_ADAPTIVE_TOPK", "0")
+    ),
+    "VLLM_ML5_MOE_TOPK_MIN": lambda: int(os.getenv("VLLM_ML5_MOE_TOPK_MIN", "6")),
+    "VLLM_ML5_MOE_TOPK_CUM_MASS": lambda: float(
+        os.getenv("VLLM_ML5_MOE_TOPK_CUM_MASS", "0.90")
+    ),
+    "VLLM_ML5_MOE_TOPK_WEIGHT_THRESH": lambda: float(
+        os.getenv("VLLM_ML5_MOE_TOPK_WEIGHT_THRESH", "0.0")
+    ),
+    "VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS": lambda: os.getenv(
+        "VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS", "0,1,27"
+    ),
+    "VLLM_ML5_MOE_STATIC_TOPK": lambda: int(os.getenv("VLLM_ML5_MOE_STATIC_TOPK", "0")),
     # Run Humming's unquantized CLAMPED_RELU2_NO_MUL down-projection input
     # through a bit-exact Triton kernel instead of Humming's process_input.
     "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
