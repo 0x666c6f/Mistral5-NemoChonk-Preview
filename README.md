@@ -117,7 +117,7 @@ Latest optimizations on top of the Pass 3 mix (INT4-g32, MTP=1). All numbers are
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
 | Baseline — INT4-g32 Pass 3 mix (`a97c056`) | 62.17 | 118.4 ms | 177.55 | 2,876.8 | 293/300 | PASS |
 | **Stacked L1+L2+L3+L4+L6+L7+L8, KV 8 GiB** | **77.50** (+24.7%) | 110.8 ms | **281.34** (+58.5%) | **3,452.4** (+20.0%) | **294/300** | **PASS** (9.8 s) |
-| **Stacked L1+L2+L3+L4+L6+L7+L8, production config** (KV 16 GiB, `--max-model-len 262144`, `--max-num-seqs 16`) | **73.20** (+17.7%), Spark A; 75.94 Spark B | 93.1 ms | **281.44** (+58.5%), Spark A; 288.51 Spark B | **3,599.4** (+25.1%) | **292/300** | **PASS** (10.2 s) |
+| **Stacked L1+L2+L3+L4+L6+L7+L8, production config** (KV 16 GiB, `--max-model-len 262144`, `--max-num-seqs 16`) | **73.20** (+17.7%), Spark A; **75.94** Spark B | 93.1 ms | **281.44** (+58.5%), Spark A; **288.51** Spark B | **3,599.4** (+25.1%), Spark A; **3,727.4** Spark B | **292/300** | **PASS** (10.2 s) |
 
 Per-lead results below are each lead alone on top of the baseline (KV 8 GiB).
 
@@ -151,9 +151,41 @@ These leads change the computation of the target model (weight precision or numb
 - **L6 — 3-bit routed experts** (`VLLM_ML5_MOE_3BIT_MODE=fp3`, default `off`; also `uint3` and `emulate`). Routed expert weights are requantized at load time to Humming `float3e0m2` (native 3-bit kernel on `sm_121`), with a block-Hadamard rotation `VLLM_ML5_MOE_3BIT_HADAMARD=64` (default `0`). Layers in `VLLM_ML5_MOE_3BIT_PROTECT_LAYERS` (default `0,1,26,27`) and the MTP draft layer stay at MXFP4. Without the Hadamard rotation the emulation scored 290/300 on GSM8K-300; with Hadamard 64 the native kernel scored 292/300.
 - **L8 — Adaptive top-k routed experts** (`VLLM_ML5_MOE_ADAPTIVE_TOPK=1`, default off). Keeps at least `VLLM_ML5_MOE_TOPK_MIN` experts (default 6) and then as many as needed to reach `VLLM_ML5_MOE_TOPK_CUM_MASS` (default 0.90) of the routing weight; pruned slots are masked with expert id `-1` and the surviving weights are renormalized. Layers in `VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS` (default `0,1,27`) and the MTP draft layer keep the full top-10. `VLLM_ML5_MOE_STATIC_TOPK` (default 0) gives a static ablation instead.
 
-### L9 — MTP head distillation (experimental, not enabled)
+### L9 — MTP head distillation (rejected, not enabled)
 
-`VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. An experimental pipeline (collection and training scripts, kept on branch `lead/L9` and not merged into `main`) was verified end to end on a 10,032-token smoke set (step-0 draft agreement 97.45%), but acceptance barely moved (c1 62.30 tok/s, acceptance 0.5485), so L9 is **not** part of the stacked configuration. A larger training run is needed to conclude.
+`VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. The distillation pipeline (branches [`lead/L9`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L9) and [`lead/L9-long`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L9-long), not merged into `main`) was evaluated both on a 10,032-token smoke set (c1 62.30 tok/s, acceptance 0.5485) and on a longer `ep1` run; neither produced a gain beyond run-to-run noise, so L9 is rejected and not enabled.
+
+### Other rejected leads
+
+In addition to L9 and the earlier Pass 0–3 rejections above (MTP=2/3 on our suite, `num_speculative_tokens_per_batch_size`, `sm121_v3`), we also rejected: NVFP4 trunk quantization, BF16 KV cache, 1M context as a speed optimization, and chunked prefill `--max-num-batched-tokens 512` (see follow-up leads below).
+
+### Follow-up leads (Spark B single-node evaluations)
+
+All follow-up leads below were measured on Spark B (GB10, production config: 16 GiB KV, MTP=1, `--max-num-seqs 16`, `--max-model-len 262144` unless noted) using two consecutive `nc_opt_bench.py` runs per server. Acceptance rule per concurrency: mean tok/s must beat the same-session reference by both **>2%** and the full reference two-run spread, with **GSM8K-300 ≥ 291/300** and **Needle 35K PASS**.
+
+| Lead / Branch | Configuration | c1 tok/s (mean / spread) | c8 tok/s (mean / spread) | Cold prefill (run 1) | GSM8K-300 | Needle 35K | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
+| [`lead/q2-head-int4`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/q2-head-int4) (`ed36791`) | `single` (margin 10.0, cap 512) vs ref `80.42 / 295.30` | **83.14** / 1.15 (**+3.38%**) | 298.09 / 3.28 (+0.94%) | 3,269.9 | 292/300 | PASS | **ACCEPT c1** (audit: 0 argmax / 1 req-set miss over 2,048 pos) |
+| [`lead/q2-head-int4`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/q2-head-int4) (`ed36791`) | `dual` (3.5 / 7.5 nats) vs ref `80.42 / 295.30` | 83.69 / 2.10 (+4.07%) | 299.33 / 4.85 (+1.36%) | 3,670.8 | 291/300 | PASS | Prefer `single` (41/2,048 req-set misses) |
+| [`lead/L2-shortlists`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L2-shortlists) (`11a08a1`) | `union_40704` vs ref `78.79 / 290.00` | 80.77 / 0.88 (+2.52%) | **298.45** / 11.07 (**+2.91%**) | 3,328.3 | 291/300 | PASS | **ACCEPT c8** (high c8 spread) |
+| [`lead/L2-shortlists`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L2-shortlists) (`11a08a1`) | `first65536` vs ref `78.79 / 290.00` | 80.13 / 0.84 (+1.71%) | **296.44** / 4.87 (**+2.22%**) | 3,311.3 | 292/300 | PASS | **ACCEPT c8** (`sojufx_32k` & `merged_32k` rejected) |
+| [`lead/ctx-1m`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/ctx-1m) (`39f28be`) | `--max-model-len 1048576` vs ref `78.79 / 290.00` | 80.51 / 2.65 (+2.18%) | 289.32 / 7.56 (−0.23%) | 3,871.9 | 294/300 | PASS | **REJECT** for speed; **1M Needle PASS** at 1,047,988 tok (TTFT 764.52 s) |
+| [`lead/L4-closed-loop`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L4-closed-loop) (`3530011`) | `--max-num-batched-tokens 512` vs `8192` (`81.81 / 300.32`) | 78.76 / 1.39 (−3.73%) | 296.57 / 4.31 (−1.25%) | 2,106.6 (−45%) | 292/300 | PASS | **REJECT** (keep 8192; mixed p99 1,045 → 150 ms, but p95 33 → 139 ms) |
+
+- **1M context capability** ([`lead/ctx-1m`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/ctx-1m)): startup succeeded at `1,048,576` tokens (2,833,412 GPU KV tokens, 2.70× max concurrency). Cold prefill measured 3,334.5 tok/s at 131K tokens (39.32 s) and 2,076.9 tok/s at 524K tokens (252.44 s). The 1M needle test passed at **1,047,988 tokens** (depth 0.499, TTFT **764.52 s**, total 765.53 s, peak KV fraction 36.9%).
+- **Closed-loop sweep at `--max-num-batched-tokens 8192`** ([`lead/L4-closed-loop`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/L4-closed-loop), 2 runs, 30 prompts/worker on Spark B): **83.13** tok/s at c1 (spread 2.26), **203.08** tok/s at c4 (spread 2.43), **286.41** tok/s at c8 (spread 0.52), and **313.13** tok/s at c16 (spread 0.48).
+
+#### Combined lead: Q2 `single` + draft shortlist ([`lead/combo-q2single-shortlist`](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/tree/lead/combo-q2single-shortlist), `bc5b3cb`)
+
+Measured in a single session on Spark B (2 consecutive `nc_opt_bench.py` runs per config, fresh server per config):
+
+| Configuration | c1 tok/s (mean / spread) | Δ c1 | c8 tok/s (mean / spread) | Δ c8 | Cold prefill (run 1) | GSM8K-300 | Needle 35K | Q2 audit (2,048 pos) | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- |
+| `combo-ref` (prod stack, 32K shortlist) | 81.53 / 0.10 | — | 293.38 / 5.91 | — | 2,054.3 | 294/300 | PASS | — | Reference |
+| **`combo-q2-union`** (Q2 `single` + `union_40704`) | **84.28** / 0.22 | **+2.75 (+3.37%)** | **299.48** / 1.57 | **+6.10 (+2.08%)** | 3,563.7 | **293/300** | **PASS** | 0 argmax / 2 req-set misses (max diff 0.125) | **ACCEPT c1 & c8 (winner)** |
+| `combo-q2-first65536` (Q2 `single` + `first65536`) | 82.18 / 1.27 | +0.65 (+0.79%) | 295.27 / 2.54 | +1.90 (+0.65%) | 3,707.6 | 292/300 | PASS | — | **REJECT** |
+
+`combo-q2-union` passes the acceptance rule at both c1 and c8 (clearing the 5.91 tok/s c8 reference spread by 0.19 tok/s) with GSM8K 293/300 and Needle 35K PASS. `combo-q2-first65536` does not clear the 2% threshold at either concurrency.
 
 ### Enabling or disabling the stack
 
