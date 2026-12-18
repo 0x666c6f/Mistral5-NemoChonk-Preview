@@ -15,7 +15,8 @@ from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -50,6 +51,7 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAMetadata,
 )
 from vllm.platforms import current_platform
 
@@ -124,6 +126,25 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
         return out
 
 
+def _mtp_active_rows(
+    rows: torch.Tensor,
+    metadata: SparseMQAMetadata,
+    num_tokens: int,
+    num_spec_tokens: int,
+    full_graph: bool,
+) -> torch.Tensor | None:
+    num_reqs = metadata.block_table.shape[0]
+    if not 0 < num_reqs < num_tokens:
+        return None
+    if (
+        full_graph
+        and metadata.prefill is None
+        and num_tokens != num_reqs * (1 + num_spec_tokens)
+    ):
+        return None
+    return rows[:num_reqs]
+
+
 class MistralLarge5MTPDecoderLayer(nn.Module):
     """Single-residual-stream SparseMQA + MoE/dense decoder block for ML5 MTP."""
 
@@ -175,6 +196,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        active_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -182,8 +204,11 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
+        if active_rows is not None:
+            attn_out = attn_out[active_rows]
+            residual = residual[active_rows]
+        shortcut_in = residual if self.has_shortcut else None
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -221,6 +246,13 @@ class MistralLarge5MTPModel(nn.Module):
         super().__init__()
         self.config = config
         self.layer_offset = layer_offset
+        self.prefill_rows: torch.Tensor | None = None
+        self.num_spec_tokens = vllm_config.num_speculative_tokens
+        self.slice_rows = (
+            envs.VLLM_ML5_MTP_SLICE_ROWS == "1"
+            and config.num_hidden_layers == 1
+            and vllm_config.parallel_config.data_parallel_size == 1
+        )
         hidden_size = config.hidden_size
 
         # Placeholder replaced by `load_eagle_model` with the target's embeddings.
@@ -274,6 +306,9 @@ class MistralLarge5MTPModel(nn.Module):
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        self.prefill_rows = rows
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -293,14 +328,36 @@ class MistralLarge5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        active_rows = None
+        if (
+            self.slice_rows
+            and self.prefill_rows is not None
+            and not torch.compiler.is_compiling()
+        ):
+            ctx = get_forward_context()
+            layer_name = self.layers[str(self.layer_offset)].self_attn.attn.layer_name
+            metadata = ctx.attn_metadata
+            md = metadata.get(layer_name) if isinstance(metadata, dict) else None
+            if isinstance(md, SparseMQAMetadata):
+                active_rows = _mtp_active_rows(
+                    self.prefill_rows,
+                    md,
+                    x.shape[0],
+                    self.num_spec_tokens,
+                    ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL,
+                )
         residual: torch.Tensor | None = None
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
+            x, residual = layer(x, residual, active_rows)
         if residual is not None:
             x, _ = self.norm(x, residual)
         else:
             x = self.norm(x)
+        if active_rows is not None:
+            out = x.new_empty((hidden_states.shape[0], x.shape[1]))
+            # Padded slots gather the same row zero, so duplicate writes agree.
+            return out.index_copy_(0, active_rows, x)
         return x
 
 

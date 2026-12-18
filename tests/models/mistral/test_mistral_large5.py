@@ -50,6 +50,7 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.mtp import (
     MistralLarge5MTP,
+    _mtp_active_rows,
     map_ml5_mtp_weight_name,
 )
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
@@ -58,6 +59,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
+    SparseMQAMetadata,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
@@ -494,6 +496,42 @@ def test_ml5_packed_mxfp4_flag_and_quant_registration():
     )
     assert q_bf16.packed_routed_experts is True
     assert q_bf16.get_config_filenames() == []
+
+
+@pytest.mark.parametrize(
+    "tokens,indices,full_graph",
+    [
+        (6922, [6921], False),
+        (128, [127], False),  # intermediate prefill chunk
+        (11, [0, 2, 10], False),  # mixed, with rejection
+        (2, [1], True),
+        (16, [1, 2, 5, 6, 9, 10, 13, 15], True),
+        (16, [0, 3, 5, 6, 9, 11, 0, 0], True),
+        (8, list(range(8)), True),  # single-token draft decode
+        (15, list(range(8)), True),  # nonuniform capture
+    ],
+)
+def test_ml5_mtp_sampled_rows(tokens, indices, full_graph):
+    md = SparseMQAMetadata(
+        num_actual_tokens=tokens,
+        block_table=torch.empty(len(indices), 1, dtype=torch.int32),
+        slot_mapping=torch.arange(tokens),
+        token_to_req=torch.empty(tokens, dtype=torch.int32),
+    )
+    buffer = torch.zeros(16, dtype=torch.long)
+    rows = _mtp_active_rows(buffer, md, tokens, 1, full_graph)
+    if full_graph and tokens != 2 * len(indices):
+        assert rows is None
+        return
+
+    # Replay updates the bound buffer in place after capture.
+    sampled = torch.tensor(indices)
+    buffer[: len(indices)].copy_(sampled)
+    assert rows is not None and torch.equal(rows, sampled)
+    x = torch.arange(tokens * 8, dtype=torch.float32).view(tokens, 8)
+    compact = x[rows].square() + x[rows]
+    out = torch.empty_like(x).index_copy_(0, rows, compact)
+    assert torch.equal(out[sampled], (x.square() + x)[sampled])
 
 
 def test_ml5_mtp_config_weight_mapping_and_packed_block_size():
