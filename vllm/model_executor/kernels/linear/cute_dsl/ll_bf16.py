@@ -27,6 +27,16 @@ def is_available() -> bool:
     return is_cutedsl_available("ll_bf16_gemm")
 
 
+def is_sm12x_supported() -> bool:
+    from vllm.platforms import current_platform
+
+    return (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((12, 0), (12, 1))
+        and is_available()
+    )
+
+
 # Default configs
 _DEFAULT_DOTPROD_BS = 128
 _DEFAULT_DOTPROD_MAX_M = 4

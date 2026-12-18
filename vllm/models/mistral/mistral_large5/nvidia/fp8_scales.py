@@ -11,6 +11,7 @@ unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 
 from pathlib import Path
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -26,6 +27,16 @@ logger = init_logger(__name__)
 _DELTA_NET_PROJECTIONS = ("attention.wo_gate", "attention.w_beta", "attention.w_decay")
 _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
+
+
+def _online_mxfp8_enabled() -> bool:
+    """VLLM_ML5_ONLINE_MXFP8, unless VLLM_ML5_ONLINE_INT4 takes precedence."""
+    if envs.VLLM_ML5_ONLINE_MXFP8 and envs.VLLM_ML5_ONLINE_INT4:
+        logger.warning_once(
+            "VLLM_ML5_ONLINE_INT4 takes precedence over VLLM_ML5_ONLINE_MXFP8."
+        )
+        return False
+    return envs.VLLM_ML5_ONLINE_MXFP8
 
 
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
@@ -66,6 +77,11 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
         text_qcfg
     )
     if not (has_built_mxfp8 or has_hf_mxfp8):
+        return
+
+    if _online_mxfp8_enabled():
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("VLLM_ML5_ONLINE_MXFP8 requires TP=1")
         return
 
     load_format = vllm_config.load_config.load_format
@@ -126,7 +142,7 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
         quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
     ):
         return
-    if load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
+    if _online_mxfp8_enabled() or load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
         return
     hf_config = draft_model_config.hf_config
     text_config = getattr(hf_config, "text_config", hf_config)

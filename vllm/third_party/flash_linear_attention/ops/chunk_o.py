@@ -36,7 +36,7 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V", "BT"],
+    key=["H", "K", "V", "BT", "OUTPUT_STRIDE"],
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_fwd_kernel_o(
@@ -55,14 +55,16 @@ def chunk_fwd_kernel_o(
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
+    BQ: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    OUTPUT_STRIDE: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     i_v, i_t, i_bh = (
-        tl.program_id(0),
-        tl.program_id(1).to(tl.int64),
+        tl.program_id(1 if OUTPUT_STRIDE > 1 else 0),
+        tl.program_id(0 if OUTPUT_STRIDE > 1 else 1).to(tl.int64),
         tl.program_id(2).to(tl.int64),
     )
     i_b, i_h = i_bh // H, i_bh % H
@@ -85,54 +87,65 @@ def chunk_fwd_kernel_o(
         bos, eos = i_b * T, i_b * T + T
 
     # offset calculation
-    q += (bos * Hg + i_h // (H // Hg)) * K
+    q += ((bos // OUTPUT_STRIDE) * Hg + i_h // (H // Hg)) * K
     k += (bos * Hg + i_h // (H // Hg)) * K
     v += (bos * H + i_h) * V
-    o += (bos * H + i_h) * V
+    o += ((bos // OUTPUT_STRIDE) * H + i_h) * V
     h += (i_tg * H + i_h).to(tl.int64) * V * K
 
-    b_o = tl.zeros([BT, BV], dtype=tl.float32)
-    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    b_o = tl.zeros([BQ, BV], dtype=tl.float32)
+    b_A = tl.zeros([BQ, BT], dtype=tl.float32)
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
+    if OUTPUT_STRIDE > 1:
+        # A chunk may start midway through the first query's group of steps.
+        o_q = i_t * BT // OUTPUT_STRIDE + tl.arange(0, BQ)
+        o_qt = (o_q + 1) * OUTPUT_STRIDE - 1
+        m_q = o_qt < tl.minimum(T, (i_t + 1) * BT)
+    else:
+        o_q, o_qt, m_q = o_t, o_t, m_t
     o_v = i_v * BV + tl.arange(0, BV)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
-        p_q = q + o_t[:, None] * (Hg * K) + o_k[None, :]
+        p_q = q + o_q[:, None] * (Hg * K) + o_k[None, :]
         p_k = k + o_k[:, None] + o_t[None, :] * (Hg * K)
         p_h = h + o_v[:, None] * K + o_k[None, :]
-        # [BT, BK]
-        b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
+        # [BQ, BK]
+        b_q = tl.load(p_q, mask=m_q[:, None] & m_k[None, :], other=0.0)
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
         # [BV, BK]
         b_h = tl.load(p_h, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
 
-        # [BT, BK] @ [BK, BV] -> [BT, BV]
+        # [BQ, BK] @ [BK, BV] -> [BQ, BV]
         b_o += tl.dot(b_q, tl.trans(b_h))
-        # [BT, BK] @ [BK, BT] -> [BT, BT]
+        # [BQ, BK] @ [BK, BT] -> [BQ, BT]
         b_A += tl.dot(b_q, b_k)
 
     if USE_G:
         g += bos * H + i_h
         p_g = g + o_t * H
         b_g = tl.load(p_g, mask=m_t, other=0.0)
-        b_o = b_o * exp(b_g)[:, None]
-        b_A = b_A * exp(b_g[:, None] - b_g[None, :])
+        if OUTPUT_STRIDE > 1:
+            b_gq = tl.load(g + o_qt * H, mask=m_q, other=0.0)
+        else:
+            b_gq = b_g
+        b_o = b_o * exp(b_gq)[:, None]
+        b_A = b_A * exp(b_gq[:, None] - b_g[None, :])
 
-    m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
+    m_A = (o_qt[:, None] >= o_t[None, :]) & (m_q[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0)
 
     p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
-    p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
+    p_o = o + o_q[:, None] * (H * V) + o_v[None, :]
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
     b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_q[:, None] & (o_v < V)[None, :])
 
 
 def chunk_fwd_o(
@@ -146,10 +159,16 @@ def chunk_fwd_o(
     chunk_indices: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
     core_attn_out: torch.Tensor | None = None,
+    output_stride: int = 1,
 ) -> torch.Tensor:
-    B, T, Hg, K, V = *q.shape, v.shape[-1]
-    H = v.shape[-2]
+    B, TQ, Hg, K = q.shape
+    _, T, H, V = v.shape
     BT = chunk_size
+    BQ = (
+        BT
+        if output_stride == 1
+        else max(16, triton.next_power_of_2(triton.cdiv(BT, output_stride)))
+    )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -157,15 +176,19 @@ def chunk_fwd_o(
         scale = k.shape[-1] ** -0.5
 
     if core_attn_out is not None:
-        assert core_attn_out.numel() >= v.numel(), (
-            f"core_attn_out too small: {core_attn_out.numel()} < {v.numel()}"
+        numel = B * TQ * H * V
+        assert core_attn_out.numel() >= numel, (
+            f"core_attn_out too small: {core_attn_out.numel()} < {numel}"
         )
-        o = core_attn_out[: v.numel()].view(*v.shape)
+        o = core_attn_out[:numel].view(B, TQ, H, V)
+    elif output_stride > 1:
+        o = v.new_empty(B, TQ, H, V)
     else:
         o = torch.empty_like(v)
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * H)
+        NV = triton.cdiv(V, meta["BV"])
+        return (NT, NV, B * H) if output_stride > 1 else (NV, NT, B * H)
 
     chunk_fwd_kernel_o[grid](
         q,
@@ -183,5 +206,7 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
+        BQ=BQ,
+        OUTPUT_STRIDE=output_stride,
     )
     return o

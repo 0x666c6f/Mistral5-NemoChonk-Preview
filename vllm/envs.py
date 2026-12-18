@@ -146,6 +146,20 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_MXFP8_FLASHINFER_PAD_M: Literal["0", "32"] = "0"
+    VLLM_ML5_ONLINE_MXFP8: bool = False
+    VLLM_ML5_MXFP8_LM_HEAD: bool = False
+    VLLM_ML5_FP8_LM_HEAD: bool = False
+    VLLM_ML5_ONLINE_INT4: bool = False
+    VLLM_ML5_INT4_LM_HEAD: bool = False
+    VLLM_ML5_MTP_INT4_HEAD: bool = False
+    VLLM_ML5_INT4_GROUP_SIZE: Literal["16", "32"] = "32"
+    VLLM_ML5_INT4_MSE_CLIP: bool = False
+    VLLM_ML5_KEEP_ATTN: bool = False
+    VLLM_ML5_KEEP_LATENT: bool = False
+    VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
+    VLLM_PARSER_DROP_INFO_CACHE: bool = False
+    VLLM_MTP_LM_HEAD_PAD_M: int = 0
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -211,6 +225,12 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_ML5_FAST_MOE_ACT: bool = False
+    VLLM_ML5_FAST_GDP_DECODE: bool = False
+    VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
+    VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT: bool = False
+    VLLM_ML5_GDP_PREFILL_FUSE: bool = False
+    VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
@@ -1354,6 +1374,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
     ),
+    # On SM12x, set to 32 to pad small FlashInfer CUTLASS MXFP8 GEMMs to 32 rows.
+    "VLLM_MXFP8_FLASHINFER_PAD_M": env_with_choices(
+        "VLLM_MXFP8_FLASHINFER_PAD_M", "0", ["0", "32"]
+    ),
+    # Quantize unscaled ML5 projections to MXFP8 at load time (TP=1).
+    "VLLM_ML5_ONLINE_MXFP8": lambda: (
+        os.getenv("VLLM_ML5_ONLINE_MXFP8", "0").lower() in ("true", "1")
+    ),
+    # Select one format for the shared ML5 target and MTP lm_head (TP=1).
+    "VLLM_ML5_MXFP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_MXFP8_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_FP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_FP8_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    # Serve the ML5 trunk linears as INT4 W4A16 quantized at load time; takes
+    # precedence over VLLM_ML5_ONLINE_MXFP8.
+    "VLLM_ML5_ONLINE_INT4": lambda: (
+        os.getenv("VLLM_ML5_ONLINE_INT4", "0").lower() in ("true", "1")
+    ),
+    # With VLLM_ML5_ONLINE_INT4, also quantize the shared target/MTP lm_head.
+    "VLLM_ML5_INT4_LM_HEAD": lambda: (
+        os.getenv("VLLM_ML5_INT4_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    # Quantize a private ML5 MTP head from the BF16 checkpoint (TP=1, PP=1).
+    "VLLM_ML5_MTP_INT4_HEAD": lambda: (
+        os.getenv("VLLM_ML5_MTP_INT4_HEAD", "0").lower() in ("true", "1")
+    ),
+    # Input channels per scale of the online INT4 weights.
+    "VLLM_ML5_INT4_GROUP_SIZE": env_with_choices(
+        "VLLM_ML5_INT4_GROUP_SIZE", "32", ["16", "32"]
+    ),
+    # Shrink each INT4 group's range to the factor with the lowest squared error.
+    "VLLM_ML5_INT4_MSE_CLIP": lambda: (
+        os.getenv("VLLM_ML5_INT4_MSE_CLIP", "0").lower() in ("true", "1")
+    ),
+    # With VLLM_ML5_ONLINE_INT4, keep the MXFP8 SparseMQA projections in MXFP8.
+    "VLLM_ML5_KEEP_ATTN": lambda: (
+        os.getenv("VLLM_ML5_KEEP_ATTN", "0").lower() in ("true", "1")
+    ),
+    # With VLLM_ML5_ONLINE_INT4, keep the routed latent projections in MXFP8.
+    "VLLM_ML5_KEEP_LATENT": lambda: (
+        os.getenv("VLLM_ML5_KEEP_LATENT", "0").lower() in ("true", "1")
+    ),
+    # On SM121, pipeline Humming MXFP8 linear tiles that spill registers
+    # (block_m 64 and 192) less deeply.
+    "VLLM_ML5_HUMMING_MXFP8_TILE_FIX": lambda: (
+        os.getenv("VLLM_ML5_HUMMING_MXFP8_TILE_FIX", "0").lower() in ("true", "1")
+    ),
+    # Reuse the streaming parser's special-token drop lexer across requests
+    # sharing the same parser config and tokenizer.
+    "VLLM_PARSER_DROP_INFO_CACHE": lambda: (
+        os.getenv("VLLM_PARSER_DROP_INFO_CACHE", "0").lower() in ("true", "1")
+    ),
+    # Zero-pad smaller ML5 MTP lm_head batches to this many rows (0: off).
+    "VLLM_MTP_LM_HEAD_PAD_M": lambda: int(os.getenv("VLLM_MTP_LM_HEAD_PAD_M", "0")),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
@@ -1746,6 +1822,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # if None, choose better gemm type automatically
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
+    ),
+    # Run Humming's unquantized CLAMPED_RELU2_NO_MUL down-projection input
+    # through a bit-exact Triton kernel instead of Humming's process_input.
+    "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_ML5_FAST_MOE_ACT", "0")
+    ),
+    # Fuse the three Householder updates per token in ML5's FLA decode fallback.
+    "VLLM_ML5_FAST_GDP_DECODE": lambda: (
+        os.getenv("VLLM_ML5_FAST_GDP_DECODE", "0").lower() in ("true", "1")
+    ),
+    # Fuse q/k L2 normalization and Householder expansion in ML5's FLA prefill.
+    "VLLM_ML5_GDP_PREFILL_PACK_QK": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_PACK_QK", "0").lower() in ("true", "1")
+    ),
+    # Emit prefix-cache checkpoints from ML5's FLA prefill, as the cuDNN one does,
+    # so the scheduler need not split prefills at them.
+    "VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT": lambda: (
+        os.getenv("VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT", "0").lower() in ("true", "1")
+    ),
+    # Keep queries and outputs compact across Householder updates in ML5's FLA prefill.
+    "VLLM_ML5_GDP_PREFILL_FUSE": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_FUSE", "0").lower() in ("true", "1")
+    ),
+    # SM121 Humming MoE tuning preset for the ML5 routed experts: "1"/"stages"/
+    # "sm121_v1" deepens pipelines and avoids the spilling 128-row tile;
+    # "tile"/"sm121_v2" also narrows the decode down-projection tile.
+    "VLLM_ML5_HUMMING_MOE_TUNE": env_with_choices(
+        "VLLM_ML5_HUMMING_MOE_TUNE",
+        "",
+        ["", "0", "1", "stages", "sm121_v1", "tile", "sm121_v2"],
     ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
@@ -2728,6 +2834,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
+        # Output-parser setup cache; does not affect compiled graphs.
+        "VLLM_PARSER_DROP_INFO_CACHE",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
     }

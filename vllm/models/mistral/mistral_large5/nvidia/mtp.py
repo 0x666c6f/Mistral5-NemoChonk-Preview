@@ -8,14 +8,19 @@ from typing import ClassVar
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup32AsymLMHeadMethod,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -357,17 +362,36 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
-        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+        head_method = None
+        if envs.VLLM_ML5_MTP_INT4_HEAD:
+            parallel = vllm_config.parallel_config
+            self.has_own_lm_head = (
+                parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+                and vllm_config.lora_config is None
+                and not (envs.VLLM_ML5_ONLINE_INT4 and envs.VLLM_ML5_INT4_LM_HEAD)
+            )
+            if self.has_own_lm_head:
+                if speculative_config.draft_lm_head_quantization is not None:
+                    raise ValueError(
+                        "VLLM_ML5_MTP_INT4_HEAD cannot be combined with "
+                        "draft_lm_head_quantization"
+                    )
+                head_method = Int4PerGroup32AsymLMHeadMethod(mse_clip=False)
+        # Eagle replaces the placeholder when the drafter shares the head.
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,
             quant_config=None,
             prefix=maybe_prefix(prefix, "lm_head"),
+            quant_method=head_method,
         )
         self.logits_processor = LogitsProcessor(
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        # Pad smaller batches to this many rows so the lm_head runs as a GEMM, not
+        # a slower 1-row GEMV (e.g. cuBLAS on sm_12x). 0 disables it.
+        self.lm_head_pad_m = envs.VLLM_MTP_LM_HEAD_PAD_M
 
     def embed_input_ids(
         self,
@@ -397,10 +421,17 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        num_rows = hidden_states.shape[0]
+        if num_rows >= self.lm_head_pad_m:
+            return self.logits_processor(self.lm_head, hidden_states)
+        padded = F.pad(hidden_states, (0, 0, 0, self.lm_head_pad_m - num_rows))
+        logits = self.logits_processor(self.lm_head, padded)
+        return None if logits is None else logits[:num_rows]
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
-        return name.startswith("mtp_")
+        return name.startswith("mtp_") or (
+            self.has_own_lm_head and name == "output.weight"
+        )
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -417,22 +448,43 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return WeightsMapper(orig_to_new_stacked=stacked)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if hasattr(weights, "filtered"):
-            mtp_weights = weights.filtered(self.is_checkpoint_tensor_used)
+        filtered = getattr(weights, "filtered", None)
+        if callable(filtered):
+            mtp_weights = filtered(self.is_checkpoint_tensor_used)
         else:
             mtp_weights = (
                 (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
             )
         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
-        prepared = prepare_ml5_weights(
-            self,
-            self.packed_modules_mapping,
-            mtp_weights,
-            lambda raw_name: map_ml5_mtp_weight_name(
+
+        def map_name(raw_name: str) -> str | None:
+            if raw_name == "output.weight":
+                return "lm_head.weight"
+            return map_ml5_mtp_weight_name(
                 raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
-            ),
+            )
+
+        def validate_head_weight(
+            prepared: Iterable[tuple[str, torch.Tensor]],
+        ) -> Iterable[tuple[str, torch.Tensor]]:
+            for name, tensor in prepared:
+                if name == "lm_head.weight" and tensor.dtype != torch.bfloat16:
+                    raise ValueError("ML5 MTP INT4 head requires BF16 output.weight")
+                yield name, tensor
+
+        prepared = prepare_ml5_weights(
+            self, self.packed_modules_mapping, mtp_weights, map_name
         )
+        if self.has_own_lm_head:
+            prepared = validate_head_weight(prepared)
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
-        # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
-        return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+        if not self.has_own_lm_head:
+            loaded.add("lm_head.weight")
+        elif (
+            "lm_head.weight" not in loaded
+            and getattr(self.lm_head.quant_method, "kernel", None) is None
+        ):
+            raise ValueError("ML5 MTP INT4 head requires checkpoint output.weight")
+        loaded.add("model.embed_tokens.weight")
+        return loaded

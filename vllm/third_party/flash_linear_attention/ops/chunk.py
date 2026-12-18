@@ -35,6 +35,7 @@ def chunk_gated_delta_rule_fwd(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    output_stride: int = 1,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -83,6 +84,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         core_attn_out=core_attn_out,
+        output_stride=output_stride,
     )
     if SUPPRESS_LEVEL < 3:
         return g, o, A, final_state, None, None, None
@@ -111,6 +113,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         core_attn_out: torch.Tensor | None = None,
         checkpoint_state: torch.Tensor | None = None,
         checkpoint_offsets: torch.Tensor | None = None,
+        output_stride: int = 1,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -131,6 +134,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             core_attn_out=core_attn_out,
             checkpoint_state=checkpoint_state,
             checkpoint_offsets=checkpoint_offsets,
+            output_stride=output_stride,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -159,6 +163,7 @@ def chunk_gated_delta_rule(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    output_stride: int = 1,
 ):
     r"""
     Args:
@@ -190,9 +195,14 @@ def chunk_gated_delta_rule(
         checkpoint_offsets (Optional[torch.Tensor]):
             Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
             chunk below the sequence length are stored.
+        output_stride (int):
+            Steps per query and output. For strides greater than 1, each sequence
+            length must be a multiple of the stride and q has shape
+            `[B, T // output_stride, H, K]`. Each query reads the state after the
+            last step of its group. Sequence offsets are measured in steps.
     Returns:
         o (torch.Tensor):
-            Outputs of shape `[B, T, H, V]`.
+            Outputs of shape `[B, T // output_stride, H, V]`.
         final_state (torch.Tensor):
             Final state of shape `[N, H, V, K]` if `output_final_state=True` else `None`.
 
@@ -277,5 +287,6 @@ def chunk_gated_delta_rule(
         core_attn_out,
         checkpoint_state,
         checkpoint_offsets,
+        output_stride,
     )
     return o, final_state

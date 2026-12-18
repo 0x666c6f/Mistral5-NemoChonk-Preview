@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused MoE utilities for Humming."""
 
+import copy
 import json
 import math
 from dataclasses import replace
@@ -72,6 +73,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
@@ -90,6 +92,44 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _clamped_relu2_bf16_kernel(
+    x_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    num_elements: tl.tensor,
+    limit: tl.tensor,
+    BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+) -> None:
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_elements
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    # Same ops as Humming's CLAMPED_RELU2_NO_MUL expression, so bit-exact.
+    clamped = (limit * tldevice.tanh(tl.div_rn(x, limit))).to(tl.bfloat16)
+    relu = tl.maximum(clamped.to(tl.float32), 0.0)
+    tl.store(out_ptr + offsets, (relu * relu).to(tl.bfloat16), mask=mask)
+
+
+def _clamped_relu2_bf16(x: torch.Tensor, out: torch.Tensor, limit: float) -> None:
+    assert x.is_contiguous() and out.is_contiguous() and x.shape == out.shape
+    num_elements = x.numel()
+    if num_elements == 0:
+        return
+    block_size = 512
+    _clamped_relu2_bf16_kernel[(triton.cdiv(num_elements, block_size),)](
+        x,
+        out,
+        num_elements,
+        limit,
+        BLOCK_SIZE=block_size,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
+    )
 
 
 def _is_humming_quant_method() -> bool:
@@ -141,6 +181,59 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
 
     logger.info_once(f"Using {gemm_type} gemm for humming moe")  # noqa
     return gemm_type
+
+
+_ML5_MOE_TUNE_LEVELS = {"1": 1, "stages": 1, "sm121_v1": 1, "tile": 2, "sm121_v2": 2}
+
+
+def _is_ml5_sm121_moe(
+    moe_config: FusedMoEConfig, layer_configs: dict[str, "HummingLayerConfig"]
+) -> bool:
+    w13, w2 = layer_configs["w13"], layer_configs["w2"]
+    return (
+        current_platform.is_device_capability(121)
+        and not envs.VLLM_BATCH_INVARIANT
+        and not moe_config.moe_parallel_config.use_ep
+        and (moe_config.num_experts, moe_config.experts_per_token) == (512, 10)
+        and (w13.shape_n, w13.shape_k, w2.shape_n, w2.shape_k) == (4096, 768, 768, 4096)
+        and all(
+            (c.a_dtype, c.b_dtype, c.weight_scale_group_size, c.num_experts)
+            == (_hm.dtypes.bfloat16, _hm.dtypes.float4e2m1, 32, 512)
+            for c in (w13, w2)
+        )
+    )
+
+
+def _ml5_sm121_tune(
+    configs: list, layer_config: "HummingLayerConfig", level: int
+) -> list:
+    """Retune Humming's SM121 indexed W4A16 MoE intervals for GB10.
+
+    Level 1 deepens each pipeline to the stages Humming's own resource fit
+    allows at the stock CTA residency and replaces >64-row tiles (128x256x64
+    spills at 255 registers) with the preceding interval's tile. Level 2 also
+    uses 64x128 tiles for the <=16-row down projection, doubling its N tiles.
+    """
+    heuristics = _hm.get_heuristics_class()
+    tuned: list = []
+    for lower, upper, config in copy.deepcopy(configs):
+        block_m, block_n, block_k = config["block_shape"]
+        if block_m > 64 and tuned:
+            config = tuned[-1][2]
+        else:
+            candidate = config | {"num_stages": 5}
+            is_decode_tile = block_m <= 16 and (block_n, block_k) == (128, 64)
+            if level >= 2 and layer_config.shape_n == 768 and is_decode_tile:
+                candidate.update(
+                    block_shape=(block_m, 64, 128), warp_shape=(block_m, 64, 32)
+                )
+            fits = heuristics._fit_moe_tile_pipeline(
+                layer_config, candidate, _hm.GemmType.INDEXED, False
+            )
+            if fits and candidate["num_stages"] >= config["num_stages"]:
+                config = candidate
+        tuned.append([lower, upper, config])
+    return tuned
 
 
 def _humming_fp8_weight_schema(
@@ -269,7 +362,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
-        self.init_humming_moe()
+        self.init_humming_moe(moe_config)
 
         if self.is_batched():
             assert max_num_tokens is not None and num_dispatchers is not None
@@ -281,7 +374,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             num_dispatchers=num_dispatchers,
         )
 
-    def init_humming_moe(self):
+    def init_humming_moe(self, moe_config: FusedMoEConfig):
         from vllm.utils.humming import get_heuristics_config
 
         self._init_buffer_layout()
@@ -303,6 +396,19 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        level = _ML5_MOE_TUNE_LEVELS.get(envs.VLLM_ML5_HUMMING_MOE_TUNE, 0)
+        if (
+            level
+            and self.humming_gemm_type() == _hm.GemmType.INDEXED
+            and _is_ml5_sm121_moe(moe_config, self.humming_configs)
+        ):
+            self.w13_tuning_config = _ml5_sm121_tune(
+                self.w13_tuning_config, self.humming_configs["w13"], level
+            )
+            self.w2_tuning_config = _ml5_sm121_tune(
+                self.w2_tuning_config, self.humming_configs["w2"], level
+            )
+            logger.info_once("Using ML5 SM121 Humming MoE tuning level %d", level)
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
@@ -393,6 +499,23 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         if not has_input_processing:
             # may_process_input would return the inputs unchanged, without scales.
             return inputs, None, None
+        if (
+            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and envs.VLLM_ML5_FAST_MOE_ACT
+            and not mode.should_quantize
+            and (hadamard_block_size or 1) == 1
+            and scatter_idx is None
+            and num_valid_tokens is None
+            and not self.is_batched()
+            and quanted_input is not None
+            and inputs.dtype == quanted_input.dtype == torch.bfloat16
+        ):
+            # Unquantized activation-only step: one Triton launch, without
+            # Humming's input-processing launch overhead.
+            limit = self.activation_config.activation_clamped_relu2_limit
+            assert limit is not None, "CLAMPED_RELU2_NO_MUL requires a limit"
+            _clamped_relu2_bf16(inputs, quanted_input, limit)
+            return quanted_input, None, None
 
         activation_kwargs = {}
         if activation is not None:
