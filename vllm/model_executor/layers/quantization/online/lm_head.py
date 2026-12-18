@@ -28,7 +28,11 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4WeightOnlyOnlineLinearMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+import vllm.envs as envs
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    unpack_quantized_values_into_int32,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
@@ -171,6 +175,26 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         weight = self.get_weight_for_quantization(layer)
         n, k = weight.shape
         packed, scales, zero_points = self.quantize(weight)
+        if (
+            envs.VLLM_ML5_Q2_HEAD
+            and self.group_size == 32
+            and self.zero_points
+            and zero_points is not None
+            and self.weight_type.size_bits == 4
+            and n == 262144
+            and k == 3072
+        ):
+            # Keep a row-major INT4-g32 copy for exact Q2-head candidate rescoring
+            # before Humming repacks layer.weight into its tiled layout.
+            layer._q2_rescore_packed = packed.detach().contiguous().clone()
+            layer._q2_rescore_scales = scales.detach().contiguous().clone()
+            layer._q2_rescore_zp = (
+                unpack_quantized_values_into_int32(
+                    zero_points, self.weight_type, packed_dim=0
+                )
+                .to(torch.uint8)
+                .contiguous()
+            )
         pack_factor = 32 // self.weight_type.size_bits
         if tied:
             # `weight` is the input embeddings' parameter, which they keep: the

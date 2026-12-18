@@ -1396,6 +1396,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.encoder_cache is not None:
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
 
+            if envs.VLLM_ML5_Q2_HEAD:
+                from vllm.models.mistral.mistral_large5.nvidia.q2_head import (
+                    integration as _ml5_q2,
+                )
+                if not hasattr(self, "_q2_safe_slots"):
+                    self._q2_safe_slots = {}
+                self._q2_safe_slots[req_index] = _ml5_q2.eligible(
+                    new_req_data.sampling_params,
+                    new_req_data.lora_request,
+                    req_id,
+                )
             self.model_state.add_request(req_index, new_req_data)
             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
             if mrope_position_delta is not None:
@@ -1816,7 +1827,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if envs.VLLM_ML5_Q2_HEAD:
+                from vllm.models.mistral.mistral_large5.nvidia.q2_head import (
+                    integration as _ml5_q2,
+                )
+                logits = _ml5_q2.sample(
+                    self, sample_hidden_states, input_batch, grammar_output
+                )
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
