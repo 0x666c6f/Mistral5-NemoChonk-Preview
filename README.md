@@ -153,7 +153,7 @@ These leads change the computation of the target model (weight precision or numb
 
 ### L9 — MTP head distillation (experimental, not enabled)
 
-`VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. The pipeline (`scripts/distill_mtp_collect.py`, `scripts/distill_mtp_train.py`) was verified end to end on a 10,032-token smoke set (step-0 draft agreement 97.45%), but acceptance barely moved (c1 62.30 tok/s, acceptance 0.5485), so L9 is **not** part of the stacked configuration. A larger training run is needed to conclude.
+`VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. An experimental pipeline (collection and training scripts, kept on branch `lead/L9` and not merged into `main`) was verified end to end on a 10,032-token smoke set (step-0 draft agreement 97.45%), but acceptance barely moved (c1 62.30 tok/s, acceptance 0.5485), so L9 is **not** part of the stacked configuration. A larger training run is needed to conclude.
 
 ### Enabling or disabling the stack
 
