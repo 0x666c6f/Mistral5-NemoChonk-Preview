@@ -109,6 +109,76 @@ One line per fork PR. Each change is opt-in unless noted.
 - **Per-batch-size speculative tokens** (`num_speculative_tokens_per_batch_size`, disabling MTP at c4–c8): c8 dropped from 182.80 to 162.89 tok/s (INT4) and from 160.91 to 141.86 tok/s (8-bit).
 - **`sm121_v3` Humming MoE tile** (tuned for c8): neutral to slightly slower (INT4 60.43 c1 / 179.22 c8; 8-bit 48.46 / 163.17). `sm121_v2` kept.
 
+## Results
+
+Latest optimizations on top of the Pass 3 mix (INT4-g32, MTP=1). All numbers are measured on one DGX Spark with our suite (`nc_opt_bench.py`, end-to-end tok/s including TTFT, greedy, `reasoning_effort=low`). Baseline = Pass 3 mix INT4-g32 measured in the same session (KV cache 8 GiB, `--max-num-seqs 8`).
+
+| Configuration | c1 tok/s | c1 TTFT | c8 aggregate tok/s | Prefill tok/s (~6.3–6.5K tokens) | GSM8K-300 | Needle 35K |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| Baseline — INT4-g32 Pass 3 mix (`a97c056`) | 62.17 | 118.4 ms | 177.55 | 2,876.8 | 293/300 | PASS |
+| **Stacked L1+L2+L3+L4+L6+L7+L8, KV 8 GiB** | **77.50** (+24.7%) | 110.8 ms | **281.34** (+58.5%) | **3,452.4** (+20.0%) | **294/300** | **PASS** (9.8 s) |
+| **Stacked L1+L2+L3+L4+L6+L7+L8, production config** (KV 16 GiB, `--max-model-len 262144`, `--max-num-seqs 16`) | **73.20** (+17.7%), Spark A; 75.94 Spark B | 93.1 ms | **281.44** (+58.5%), Spark A; 288.51 Spark B | **3,599.4** (+25.1%) | **292/300** | **PASS** (10.2 s) |
+
+Per-lead results below are each lead alone on top of the baseline (KV 8 GiB).
+
+| Lead | Change | c1 tok/s | c8 tok/s | Prefill tok/s | GSM8K-300 | Needle 35K | Status |
+| --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
+| L1 | Draft vocabulary shortlist (32K) | 65.73 (+5.7%) | 185.33 (+4.4%) | 3,353.6 | 293/300 | PASS | accepted |
+| L2 | Skip MTP draft compute on never-sampled rows | 63.74 (+2.5%) | 185.55 (+4.5%) | 3,398.8 (+18.1%) | 295/300 | PASS | accepted |
+| L3 | Fuse GDP decode gate kernels | 63.91 | 184.38 | 2,422.7 | 293/300 | PASS | accepted (≈ −1.1% c1 / −1.4% c8 time per step) |
+| L4 | GDP prefill zero-copy + conv-pack fusion | 60.95 | 176.96 | 3,589.5 (+24.8%) | 293/300 | PASS (10.0 s) | accepted (prefill) |
+| L5 | Diagnose INT4 P2→P3 KV/Mamba kernel slowdown | — | P2 flags 181.85 vs P3 flags 182.12 | — | — | — | no code change: caused by host swap pressure on one node |
+| L6 | 3-bit (`fp3`) routed experts, Hadamard 64 | 66.30 (+6.6%) | 206.25 (+16.2%) | 3,230.3 | 292/300 | PASS | accepted |
+| L7 | Activation-sparse W2 read (87.7% exact zeros after ReLU²) | 70.05 (+12.7%) | 238.73 (+34.5%) | 3,383.4 | 293/300 | PASS | accepted (+23.1 GiB RAM) |
+| L8 | Adaptive top-k routed experts | 64.86 (+4.3%) | 204.19 (+15.0%) | 2,866.3 | 293/300 | PASS | accepted |
+| L9 | MTP head distillation | 62.30 | 183.96 | 3,479.2 | not run | not run | experimental, not enabled |
+
+### Weight-preserving optimizations
+
+These leads do not change the weights of the target model.
+
+- **L1 — Draft vocabulary shortlist** (`VLLM_ML5_MTP_HEAD_SHORTLIST=<path>`, default empty = off). The MTP draft `lm_head` is restricted to the 32,768 most frequent Tekken tokens. Only the draft changes; rejected drafts are still verified by the full target head. The list used for the results is versioned at [`docs/gb10-results/shortlist_32k.json`](docs/gb10-results/shortlist_32k.json) (SHA-256 `2fc3fabc9e19c5f5243a9edb375b278e9a3885de432ad343c9b8ff911a4e6a04`). It can be regenerated with [`docs/gb10-results/build_shortlist.py`](docs/gb10-results/build_shortlist.py): the script ranks token IDs by frequency over a small FR/EN/code/math/JSON sample plus the prompts of the benchmark suite, always keeps the first 1,024 IDs, and writes sorted lists of 32K and 64K IDs. Requires TP=PP=1, no LoRA and greedy drafts.
+- **L2 — Skip MTP draft compute on never-sampled rows** (`VLLM_ML5_MTP_SLICE_ROWS=1`, default `0`). During prefill, the MTP draft only needs the rows that produce the next draft token; the other rows skip the draft FFN/MoE compute.
+- **L3 — GDP decode gate fusion** (`VLLM_ML5_GDP_DECODE_FUSE_GATES=1`, default off). Fuses the small gate kernels around the GDP decode kernel and writes the speculative output in place. Bit-exact against the unfused path in GPU unit tests.
+- **L4 — GDP prefill copies and conv packing** (`VLLM_ML5_GDP_PREFILL_ZERO_COPY=1`, `VLLM_ML5_GDP_PREFILL_CONV_PACK=1`, default off). Removes redundant copies/zero-fills in GDP prefill and fuses convolution packing. Mostly a prefill/TTFT win.
+- **L7 — Activation-sparse W2 read** (`VLLM_ML5_SPARSE_W2=1`, default off). After the clamped ReLU² activation, 87.7% of the routed-expert activations are exactly zero in decode (measured probe). For small decode batches (≤ 16 tokens) a Triton kernel reads only the W2 columns of the non-zero activations, from a column-major MXFP4 copy of W2 built at load time. Cost: **+23.1 GiB** of unified memory. Disable with `VLLM_ML5_SPARSE_W2=0` if memory is tight.
+- **L5 — KV/Mamba slowdown diagnosis.** The P2→P3 slowdown seen in earlier traces did not reproduce on the same node with P2 vs P3 flags (c8 181.85 vs 182.12 tok/s); it was traced to host swap pressure. No code change.
+
+### Weight-modifying optimizations
+
+These leads change the computation of the target model (weight precision or number of experts), so they are gated on quality.
+
+- **L6 — 3-bit routed experts** (`VLLM_ML5_MOE_3BIT_MODE=fp3`, default `off`; also `uint3` and `emulate`). Routed expert weights are requantized at load time to Humming `float3e0m2` (native 3-bit kernel on `sm_121`), with a block-Hadamard rotation `VLLM_ML5_MOE_3BIT_HADAMARD=64` (default `0`). Layers in `VLLM_ML5_MOE_3BIT_PROTECT_LAYERS` (default `0,1,26,27`) and the MTP draft layer stay at MXFP4. Without the Hadamard rotation the emulation scored 290/300 on GSM8K-300; with Hadamard 64 the native kernel scored 292/300.
+- **L8 — Adaptive top-k routed experts** (`VLLM_ML5_MOE_ADAPTIVE_TOPK=1`, default off). Keeps at least `VLLM_ML5_MOE_TOPK_MIN` experts (default 6) and then as many as needed to reach `VLLM_ML5_MOE_TOPK_CUM_MASS` (default 0.90) of the routing weight; pruned slots are masked with expert id `-1` and the surviving weights are renormalized. Layers in `VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS` (default `0,1,27`) and the MTP draft layer keep the full top-10. `VLLM_ML5_MOE_STATIC_TOPK` (default 0) gives a static ablation instead.
+
+### L9 — MTP head distillation (experimental, not enabled)
+
+`VLLM_ML5_MTP_DISTILL_CKPT=<safetensors>` (default empty) loads an overlay of retrained MTP weights. The pipeline (`scripts/distill_mtp_collect.py`, `scripts/distill_mtp_train.py`) was verified end to end on a 10,032-token smoke set (step-0 draft agreement 97.45%), but acceptance barely moved (c1 62.30 tok/s, acceptance 0.5485), so L9 is **not** part of the stacked configuration. A larger training run is needed to conclude.
+
+### Enabling or disabling the stack
+
+Add these to the Pass 3 INT4-g32 environment (Quick start below). Every flag defaults to off, so the Pass 3 behavior is unchanged when they are unset.
+
+```bash
+export VLLM_ML5_MTP_HEAD_SHORTLIST=/path/to/docs/gb10-results/shortlist_32k.json   # L1 (unset to disable)
+export VLLM_ML5_MTP_SLICE_ROWS=1                 # L2
+export VLLM_ML5_GDP_DECODE_FUSE_GATES=1          # L3
+export VLLM_ML5_GDP_PREFILL_ZERO_COPY=1          # L4
+export VLLM_ML5_GDP_PREFILL_CONV_PACK=1          # L4
+export VLLM_ML5_SPARSE_W2=1                      # L7 (set 0 to disable; saves ~23 GiB RAM)
+export VLLM_ML5_MOE_3BIT_MODE=fp3                # L6 (set off to disable)
+export VLLM_ML5_MOE_3BIT_PROTECT_LAYERS=0,1,26,27
+export VLLM_ML5_MOE_3BIT_HADAMARD=64
+export VLLM_ML5_MOE_ADAPTIVE_TOPK=1              # L8 (set 0 to disable)
+export VLLM_ML5_MOE_TOPK_MIN=6
+export VLLM_ML5_MOE_TOPK_CUM_MASS=0.90
+export VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS=0,1,27
+```
+
+Measured on the production config (KV 16 GiB, 262K context, 16 sequences) on Spark A: the **weight-preserving stack L1+L2+L3+L4+L7** (L6 and L8 off) reached **69.92** tok/s c1 (TTFT 110.1 ms), **228.32** tok/s c8 and 3,234.7 tok/s prefill, with GSM8K-300 **292/300** and Needle 35K PASS (10.4 s).
+
+Weight-preserving only: keep L1, L2, L3, L4 and L7, and leave `VLLM_ML5_MOE_3BIT_MODE=off` and `VLLM_ML5_MOE_ADAPTIVE_TOPK=0`.
+
 ## Quick start
 
 Build this fork from source as described in the upstream instructions below ([Install](#install)), then launch one of the two profiles.
