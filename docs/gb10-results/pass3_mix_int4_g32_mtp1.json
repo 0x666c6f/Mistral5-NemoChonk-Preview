@@ -1,0 +1,37 @@
+{
+  "label": "p3_mix_int4_g32_mtp1",
+  "c1_tok_s": 62.57,
+  "c1_ttft_ms": 118.6,
+  "c1_mtp": {
+    "drafts": 653,
+    "acc_rate": 0.5651,
+    "tok_per_step": 1.565,
+    "per_pos": {
+      "0": 0.5651
+    }
+  },
+  "c8_tok_s": 180.04,
+  "c8_ttft_ms": 563.6,
+  "c8_mtp": {
+    "drafts": 1297,
+    "acc_rate": 0.5767,
+    "tok_per_step": 1.577,
+    "per_pos": {
+      "0": 0.5767
+    }
+  },
+  "prefill_tokens": 6701,
+  "prefill_ttft_ms": 2135.1,
+  "prefill_tok_s": 3138.5,
+  "quality": {
+    "math_ok": true,
+    "math_ans": "4386",
+    "json_ok": true,
+    "json_ans": "{\"city\":\"Toulouse\",\"pop_k\":504,\"tags\":[\"aero\",\"space\"]}",
+    "py_ok": true,
+    "tool_ok": true,
+    "all_ok": true
+  },
+  "ram_avail_mb": 46813,
+  "swap_used_mb": 1024
+}

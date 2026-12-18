@@ -1,0 +1,327 @@
+{
+  "date": "2026-12-18",
+  "host": "a single DGX Spark (GB10, sm_121)",
+  "engine": "TensorFold mistral5 native, fork davidkinnes/TensorFold branch feat/mistral5 @ 152b6032 + GB10 patches 0002/0003 from davidkinnes/NemoChonk-Nano-95B-DGX-Spark @ 0511ba1",
+  "upstream_status": "ashhart/TensorFold: PR #10229 closed unmerged (draft), main has no zig/src/families/mistral5, latest release v1.4.5 (2026-12-17). Source publicly available on author fork.",
+  "checkpoint": "/home/<user>/.cache/spark-bench-grok/hf/nemochonk-nano (official MXFP4)",
+  "server_args": "tensorfold-mistral5 <model> mistral5_ops.cubin 18888 524288 8 (bound to 127.0.0.1 via local patch), MTP-3 built-in, recent-window attention default",
+  "load_time_s": 34.06,
+  "our_suite_nc_opt_bench": {
+    "run1": {
+      "label": "tf_nc_suite_run1",
+      "c1_tok_s": 38.14,
+      "c1_ttft_ms": 151.0,
+      "c1_mtp": {
+        "drafts": 0,
+        "acc_rate": 0.0,
+        "tok_per_step": 1.0,
+        "per_pos": {}
+      },
+      "c8_tok_s": 117.2,
+      "c8_ttft_ms": 965.9,
+      "c8_mtp": {
+        "drafts": 0,
+        "acc_rate": 0.0,
+        "tok_per_step": 1.0,
+        "per_pos": {}
+      },
+      "prefill_tokens": 6457,
+      "prefill_ttft_ms": 2678.9,
+      "prefill_tok_s": 2410.3,
+      "quality": {
+        "math_ok": true,
+        "math_ans": "4386",
+        "json_ok": true,
+        "json_ans": "{\"city\":\"Toulouse\",\"pop_k\":504,\"tags\":[\"aero\",\"space\"]}",
+        "py_ok": true,
+        "tool_ok": true,
+        "all_ok": true
+      },
+      "ram_avail_mb": 43887,
+      "swap_used_mb": 1108
+    },
+    "run2": {
+      "label": "tf_nc_suite_run2",
+      "c1_tok_s": 38.03,
+      "c1_ttft_ms": 150.7,
+      "c1_mtp": {
+        "drafts": 0,
+        "acc_rate": 0.0,
+        "tok_per_step": 1.0,
+        "per_pos": {}
+      },
+      "c8_tok_s": 117.2,
+      "c8_ttft_ms": 963.2,
+      "c8_mtp": {
+        "drafts": 0,
+        "acc_rate": 0.0,
+        "tok_per_step": 1.0,
+        "per_pos": {}
+      },
+      "prefill_tokens": 6457,
+      "prefill_ttft_ms": 2658.7,
+      "prefill_tok_s": 2428.6,
+      "quality": {
+        "math_ok": true,
+        "math_ans": "4386",
+        "json_ok": true,
+        "json_ans": "{\"city\":\"Toulouse\",\"pop_k\":504,\"tags\":[\"aero\",\"space\"]}",
+        "py_ok": true,
+        "tool_ok": true,
+        "all_ok": true
+      },
+      "ram_avail_mb": 43889,
+      "swap_used_mb": 1108
+    },
+    "note": "nc_opt_bench.py already uses temperature 0.0 (greedy) and sends reasoning_effort=low; c1 tok/s = completion_tokens / total time incl. TTFT"
+  },
+  "our_suite_c4": {
+    "run1": {
+      "c4_tok_s": 88.17,
+      "c4_ttft_ms": 504.7,
+      "c4_completion_tokens": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "c4_wall_s": 11.613,
+      "c4_per_stream_dec_tok_s": [
+        22.96,
+        22.96,
+        22.96,
+        22.96
+      ],
+      "label": "tf_c4_run1"
+    },
+    "run2": {
+      "c4_tok_s": 88.12,
+      "c4_ttft_ms": 501.7,
+      "c4_completion_tokens": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "c4_wall_s": 11.62,
+      "c4_per_stream_dec_tok_s": [
+        22.94,
+        22.94,
+        22.94,
+        22.94
+      ],
+      "label": "tf_c4_run2"
+    },
+    "note": "4 first prompts of the c8 set, 256 tokens, temperature 0.0, aggregate = tokens / wall"
+  },
+  "dkpeall_protocol_tensorfold_bench": [
+    {
+      "name": "warmup",
+      "cached": 0,
+      "prefill": 131.4,
+      "aggregate": 47.42,
+      "streams": [
+        {
+          "ttft_ms": 123.68,
+          "sha256": "9d86ff2bfa55d054c9931ce2956a2f5ee670a00c92f54b5ac48da06a51cc8139",
+          "decode": 70.47,
+          "prompt_tokens": 9,
+          "completion_tokens": 16,
+          "total_tokens": 25
+        }
+      ]
+    },
+    {
+      "name": "code",
+      "cached": 0,
+      "prefill": 233.1,
+      "aggregate": 42.06,
+      "streams": [
+        {
+          "ttft_ms": 186.95,
+          "sha256": "0a3520300a6514b09bd63e7d420a8c988b09d2784bc4fef629c5118c9fa26ef9",
+          "decode": 43.23,
+          "prompt_tokens": 31,
+          "completion_tokens": 256,
+          "total_tokens": 287
+        }
+      ]
+    },
+    {
+      "name": "prose",
+      "cached": 0,
+      "prefill": 231.3,
+      "aggregate": 42.84,
+      "streams": [
+        {
+          "ttft_ms": 192.17,
+          "sha256": "737ccf5caef236a15b39133c8f72a5adec539d26f3dc9a9de899619df44e2255",
+          "decode": 45.43,
+          "prompt_tokens": 32,
+          "completion_tokens": 128,
+          "total_tokens": 160
+        }
+      ]
+    },
+    {
+      "name": "code4",
+      "cached": 0,
+      "prefill": 233.4,
+      "aggregate": 99.98,
+      "streams": [
+        {
+          "ttft_ms": 568.91,
+          "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+          "decode": 27.91,
+          "prompt_tokens": 31,
+          "completion_tokens": 128,
+          "total_tokens": 159
+        },
+        {
+          "ttft_ms": 569.0,
+          "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+          "decode": 27.91,
+          "prompt_tokens": 31,
+          "completion_tokens": 128,
+          "total_tokens": 159
+        },
+        {
+          "ttft_ms": 568.4,
+          "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+          "decode": 27.9,
+          "prompt_tokens": 31,
+          "completion_tokens": 128,
+          "total_tokens": 159
+        },
+        {
+          "ttft_ms": 568.32,
+          "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+          "decode": 27.91,
+          "prompt_tokens": 31,
+          "completion_tokens": 128,
+          "total_tokens": 159
+        }
+      ]
+    },
+    {
+      "name": "sample",
+      "cached": 0,
+      "prefill": 232.8,
+      "aggregate": 34.95,
+      "streams": [
+        {
+          "ttft_ms": 161.84,
+          "sha256": "51c01fca97fcac6532f2612e4bffdd61925ecd744599a603cd77cf7fb6e2ec43",
+          "decode": 36.29,
+          "prompt_tokens": 31,
+          "completion_tokens": 128,
+          "total_tokens": 159
+        }
+      ]
+    },
+    {
+      "name": "cold16384",
+      "cached": 0,
+      "prefill": 2675.7,
+      "aggregate": 2.11,
+      "streams": [
+        {
+          "ttft_ms": 7219.39,
+          "sha256": "b56df64167d52c9de80e462cb656d599909c916fd66546cc72136b528f1b5d12",
+          "decode": 39.58,
+          "prompt_tokens": 19105,
+          "completion_tokens": 16,
+          "total_tokens": 19121
+        }
+      ]
+    },
+    {
+      "name": "cold8192",
+      "cached": 0,
+      "prefill": 2567.6,
+      "aggregate": 3.84,
+      "streams": [
+        {
+          "ttft_ms": 3789.3,
+          "sha256": "fd9970d0395934be5f735cc6f62f3848adad9672d478ec93beea29c82c1465e3",
+          "decode": 39.71,
+          "prompt_tokens": 9529,
+          "completion_tokens": 16,
+          "total_tokens": 9545
+        }
+      ]
+    },
+    {
+      "name": "repeat",
+      "cached": 9529,
+      "prefill": 0.0,
+      "aggregate": 34.76,
+      "streams": [
+        {
+          "ttft_ms": 81.82,
+          "sha256": "fd9970d0395934be5f735cc6f62f3848adad9672d478ec93beea29c82c1465e3",
+          "decode": 39.66,
+          "prompt_tokens": 9529,
+          "completion_tokens": 16,
+          "total_tokens": 9545
+        }
+      ]
+    },
+    {
+      "name": "turn2",
+      "cached": 9529,
+      "prefill": 185.0,
+      "aggregate": 31.02,
+      "streams": [
+        {
+          "ttft_ms": 212.81,
+          "sha256": "bbd0788ad6dc40aedf24c0d7bb646406bc9ce20ae2ea2f52f61ec90d16b71a25",
+          "decode": 49.57,
+          "prompt_tokens": 9554,
+          "completion_tokens": 16,
+          "total_tokens": 9570
+        }
+      ]
+    },
+    {
+      "name": "cold2048",
+      "cached": 0,
+      "prefill": 2377.9,
+      "aggregate": 11.65,
+      "streams": [
+        {
+          "ttft_ms": 1071.45,
+          "sha256": "ced2298c64ca4f71df8237b27bfe4df95df069d7380133538e463cda9ce7f977",
+          "decode": 49.67,
+          "prompt_tokens": 2361,
+          "completion_tokens": 16,
+          "total_tokens": 2377
+        }
+      ]
+    }
+  ],
+  "reference_vllm_ours": {
+    "int4_g32_P2_PR16": {
+      "c1": 63.58,
+      "c8": 182.8
+    },
+    "int4_g32_P3_PR19": {
+      "c1": 62.57,
+      "c8": 180.04,
+      "ttft_c1_ms": 118.6,
+      "prefill_tok_s": 3138.5
+    },
+    "8bit_fp8_P3_PR19": {
+      "c1": 48.72,
+      "c8": 163.93,
+      "ttft_c1_ms": 145.6,
+      "prefill_tok_s": 3307.8
+    }
+  },
+  "reference_dkpeall_published": {
+    "greedy_code_c1_decode": 41.74,
+    "greedy_code_c4_aggregate": 96.33,
+    "cold_prefill_19105": 2385,
+    "note": "first GB10 build; current build README: 41.68 / 95.90 / 2520"
+  }
+}
