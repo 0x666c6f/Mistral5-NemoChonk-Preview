@@ -288,6 +288,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
         norm_before_gate: bool,
         is_rms_norm: bool,
         activation: str,
+        stride_z_row: int | None = None,
     ) -> list[CompileKey]:
         if max_num_tokens < 1 or rows_per_token < 1 or groups_per_row < 1:
             return []
@@ -327,7 +328,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
                 rstd_aligned=True,
                 stride_x_row=group_size * groups_per_row,
                 stride_y_row=group_size * groups_per_row,
-                stride_z_row=group_size * groups_per_row,
+                stride_z_row=stride_z_row or group_size * groups_per_row,
                 stride_w_group=0 if groups_per_row > 1 else group_size,
                 M=M,
                 N=group_size,
@@ -574,8 +575,7 @@ def layernorm_fn(
     )
 
 
-@input_guard
-def rmsnorm_fn(
+def _rmsnorm_fn(
     x,
     weight,
     bias,
@@ -588,6 +588,9 @@ def rmsnorm_fn(
     return _layer_norm_fn_impl(
         x, weight, bias, z, eps, group_size, norm_before_gate, True, activation
     )
+
+
+rmsnorm_fn = input_guard(_rmsnorm_fn)
 
 
 class RMSNormGated(nn.Module):
@@ -619,7 +622,15 @@ class RMSNormGated(nn.Module):
 
     def forward(self, x, z=None):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
-        return rmsnorm_fn(
+        norm = rmsnorm_fn
+        if (
+            envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY
+            and z is not None
+            and z.ndim == 2
+            and z.stride(-1) == 1
+        ):
+            norm = _rmsnorm_fn
+        return norm(
             x,
             self.weight,
             self.bias,

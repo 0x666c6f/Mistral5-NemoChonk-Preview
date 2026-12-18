@@ -153,6 +153,8 @@ if TYPE_CHECKING:
     VLLM_ML5_ONLINE_INT4: bool = False
     VLLM_ML5_INT4_LM_HEAD: bool = False
     VLLM_ML5_MTP_INT4_HEAD: bool = False
+    VLLM_ML5_MTP_HEAD_SHORTLIST: str = ""
+    VLLM_ML5_MTP_SLICE_ROWS: Literal["0", "1"] = "0"
     VLLM_ML5_INT4_GROUP_SIZE: Literal["16", "32"] = "32"
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
@@ -225,12 +227,25 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_ML5_MOE_ADAPTIVE_TOPK: bool = False
+    VLLM_ML5_MOE_TOPK_MIN: int = 6
+    VLLM_ML5_MOE_TOPK_CUM_MASS: float = 0.90
+    VLLM_ML5_MOE_TOPK_WEIGHT_THRESH: float = 0.0
+    VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS: str = "0,1,27"
+    VLLM_ML5_MOE_STATIC_TOPK: int = 0
     VLLM_ML5_FAST_MOE_ACT: bool = False
+    VLLM_ML5_SPARSE_W2: bool = False
     VLLM_ML5_FAST_GDP_DECODE: bool = False
+    VLLM_ML5_GDP_DECODE_FUSE_GATES: bool = False
     VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
     VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT: bool = False
     VLLM_ML5_GDP_PREFILL_FUSE: bool = False
+    VLLM_ML5_GDP_PREFILL_CONV_PACK: bool = False
+    VLLM_ML5_GDP_PREFILL_ZERO_COPY: bool = False
     VLLM_ML5_HUMMING_MOE_TUNE: str = ""
+    VLLM_ML5_MOE_3BIT_MODE: Literal["off", "emulate", "uint3", "fp3"] = "off"
+    VLLM_ML5_MOE_3BIT_HADAMARD: int = 0
+    VLLM_ML5_MOE_3BIT_PROTECT_LAYERS: str = "0,1,26,27"
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
@@ -1398,10 +1413,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_INT4_LM_HEAD": lambda: (
         os.getenv("VLLM_ML5_INT4_LM_HEAD", "0").lower() in ("true", "1")
     ),
+    # Run the single-layer MTP FFN only on sampled rows after cache writes.
+    "VLLM_ML5_MTP_SLICE_ROWS": env_with_choices(
+        "VLLM_ML5_MTP_SLICE_ROWS", "0", ["0", "1"]
+    ),
     # Quantize a private ML5 MTP head from the BF16 checkpoint (TP=1, PP=1).
     "VLLM_ML5_MTP_INT4_HEAD": lambda: (
         os.getenv("VLLM_ML5_MTP_INT4_HEAD", "0").lower() in ("true", "1")
     ),
+    # Sorted target token IDs for a private INT4 MTP head (JSON or PT).
+    "VLLM_ML5_MTP_HEAD_SHORTLIST": lambda: os.getenv("VLLM_ML5_MTP_HEAD_SHORTLIST", ""),
     # Input channels per scale of the online INT4 weights.
     "VLLM_ML5_INT4_GROUP_SIZE": env_with_choices(
         "VLLM_ML5_INT4_GROUP_SIZE", "32", ["16", "32"]
@@ -1823,14 +1844,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
+    # Prune ML5 routes without changing the configured expert count per token.
+    "VLLM_ML5_MOE_ADAPTIVE_TOPK": lambda: maybe_convert_bool(
+        os.getenv("VLLM_ML5_MOE_ADAPTIVE_TOPK", "0")
+    ),
+    "VLLM_ML5_MOE_TOPK_MIN": lambda: int(os.getenv("VLLM_ML5_MOE_TOPK_MIN", "6")),
+    "VLLM_ML5_MOE_TOPK_CUM_MASS": lambda: float(
+        os.getenv("VLLM_ML5_MOE_TOPK_CUM_MASS", "0.90")
+    ),
+    "VLLM_ML5_MOE_TOPK_WEIGHT_THRESH": lambda: float(
+        os.getenv("VLLM_ML5_MOE_TOPK_WEIGHT_THRESH", "0.0")
+    ),
+    "VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS": lambda: os.getenv(
+        "VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS", "0,1,27"
+    ),
+    "VLLM_ML5_MOE_STATIC_TOPK": lambda: int(os.getenv("VLLM_ML5_MOE_STATIC_TOPK", "0")),
     # Run Humming's unquantized CLAMPED_RELU2_NO_MUL down-projection input
     # through a bit-exact Triton kernel instead of Humming's process_input.
     "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
         os.environ.get("VLLM_ML5_FAST_MOE_ACT", "0")
     ),
+    # Requantize routed MXFP4 down projections along N for sparse decode.
+    "VLLM_ML5_SPARSE_W2": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_ML5_SPARSE_W2", "0")
+    ),
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (
         os.getenv("VLLM_ML5_FAST_GDP_DECODE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_GDP_DECODE_FUSE_GATES": lambda: (
+        os.getenv("VLLM_ML5_GDP_DECODE_FUSE_GATES", "0").lower() in ("true", "1")
     ),
     # Fuse q/k L2 normalization and Householder expansion in ML5's FLA prefill.
     "VLLM_ML5_GDP_PREFILL_PACK_QK": lambda: (
@@ -1844,6 +1887,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Keep queries and outputs compact across Householder updates in ML5's FLA prefill.
     "VLLM_ML5_GDP_PREFILL_FUSE": lambda: (
         os.getenv("VLLM_ML5_GDP_PREFILL_FUSE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_GDP_PREFILL_CONV_PACK": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_CONV_PACK", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_GDP_PREFILL_ZERO_COPY": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_ZERO_COPY", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_MOE_3BIT_MODE": env_with_choices(
+        "VLLM_ML5_MOE_3BIT_MODE", "off", ["off", "emulate", "uint3", "fp3"]
+    ),
+    "VLLM_ML5_MOE_3BIT_HADAMARD": lambda: int(
+        env_with_choices("VLLM_ML5_MOE_3BIT_HADAMARD", "0", ["0", "32", "64", "128"])()
+        or "0"
+    ),
+    # Comma-separated target layer indices to keep at MXFP4, or "none".
+    "VLLM_ML5_MOE_3BIT_PROTECT_LAYERS": lambda: os.getenv(
+        "VLLM_ML5_MOE_3BIT_PROTECT_LAYERS", "0,1,26,27"
     ),
     # SM121 Humming MoE tuning preset for the ML5 routed experts: "1"/"stages"/
     # "sm121_v1" deepens pipelines and avoids the spilling 128-row tile;

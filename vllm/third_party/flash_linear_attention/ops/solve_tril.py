@@ -12,6 +12,7 @@ import os
 
 import torch
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -221,7 +222,7 @@ def merge_16x16_to_32x32_inverse_kernel(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4, 5]
     ],
-    key=["H", "BT", "IS_VARLEN"],
+    key=["H", "BT", "IS_VARLEN", "ZERO_UPPER"],
 )
 @triton.jit(do_not_specialize=["T"])
 def merge_16x16_to_64x64_inverse_kernel(
@@ -235,6 +236,7 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    ZERO_UPPER: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
@@ -458,6 +460,18 @@ def merge_16x16_to_64x64_inverse_kernel(
             [i_t * BT + 48, 32], b_Ai_43.to(desc_o.dtype, fp_downcast_rounding="rtne")
         )
 
+    if ZERO_UPPER:
+        zeros = tl.full((16, 16), 0, Ai.dtype.element_ty)
+        for row in tl.static_range(3):
+            for col in tl.static_range(row + 1, 4):
+                if USE_TMA:
+                    desc_o.store([i_t * BT + row * 16, col * 16], zeros)
+                else:
+                    rows = o_t[:, None] + row * 16
+                    tl.store(
+                        Ai + rows * (H * BT) + col * 16 + o_i[None, :], zeros, rows < T
+                    )
+
 
 @input_guard
 def solve_tril(
@@ -492,7 +506,9 @@ def solve_tril(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
-    Ai = torch.zeros_like(A, dtype=output_dtype)
+    zero_upper = BT == 64 and envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY
+    alloc = torch.empty_like if zero_upper else torch.zeros_like
+    Ai = alloc(A, dtype=output_dtype)
     if BT == 16:
         merge_fn = solve_tril_16x16_kernel
     elif BT == 32:
@@ -510,5 +526,6 @@ def solve_tril(
         BT=BT,
         USE_TMA=is_tma_supported,
         DOT_PRECISION=FLA_TRIL_PRECISION,
+        **({"ZERO_UPPER": zero_upper} if BT == 64 else {}),
     )
     return Ai

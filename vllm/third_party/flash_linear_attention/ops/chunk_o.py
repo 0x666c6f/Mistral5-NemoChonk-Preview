@@ -12,6 +12,8 @@
 
 import torch
 
+from vllm import envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -20,6 +22,17 @@ from .utils import FLA_CHUNK_SIZE, check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+
+
+def _prune_configs(configs, named_args, **kwargs):
+    if (
+        envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY
+        and kwargs["OUTPUT_STRIDE"] > 1
+        and kwargs["V"] == 64
+        and current_platform.is_device_capability(121)
+    ):
+        return [c for c in configs if c.kwargs["BV"] == 64 and c.num_warps == 2]
+    return configs
 
 
 @triton.heuristics(
@@ -36,6 +49,7 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
     ],
+    prune_configs_by={"early_config_prune": _prune_configs},
     key=["H", "K", "V", "BT", "OUTPUT_STRIDE"],
 )
 @triton.jit(do_not_specialize=["T"])

@@ -4,12 +4,13 @@
 
 from collections.abc import Callable
 from functools import partial
-from typing import Literal, assert_never
+from typing import Literal, NamedTuple, assert_never
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -37,6 +38,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
@@ -46,6 +48,34 @@ from vllm.triton_utils import tl, triton
 RouterBiasSpace = Literal["logit", "score"]
 
 _INT64_MIN = tl.constexpr(-(2**63))
+
+
+class _RoutePruning(NamedTuple):
+    min_k: int
+    cum_mass: float = 0.0
+    weight_thresh: float = 0.0
+
+
+def _route_pruning(prefix: str, config: PreTrainedConfig) -> _RoutePruning | None:
+    static_k = envs.VLLM_ML5_MOE_STATIC_TOPK
+    if static_k <= 0 and not envs.VLLM_ML5_MOE_ADAPTIVE_TOPK:
+        return None
+    layer = extract_layer_index(prefix)
+    excluded = envs.VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS.split(",")
+    # MTP layers are numbered after the target layers.
+    if layer >= config.num_hidden_layers or layer in (
+        int(i) for i in excluded if i.strip()
+    ):
+        return None
+    if static_k > 0:
+        return (
+            _RoutePruning(static_k) if static_k < config.num_experts_per_tok else None
+        )
+    return _RoutePruning(
+        max(1, envs.VLLM_ML5_MOE_TOPK_MIN),
+        envs.VLLM_ML5_MOE_TOPK_CUM_MASS,
+        envs.VLLM_ML5_MOE_TOPK_WEIGHT_THRESH,
+    )
 
 
 @triton.jit(do_not_specialize=["logits_stride", "routed_scale"])
@@ -64,6 +94,9 @@ def _sigmoid_bias_topk_kernel(
     BLOCK_K: tl.constexpr,
     BITONIC: tl.constexpr,
     HAS_PADDING: tl.constexpr,
+    MIN_K: tl.constexpr,
+    CUM_MASS: tl.constexpr,
+    WEIGHT_THRESH: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + row * logits_stride
@@ -93,6 +126,20 @@ def _sigmoid_bias_topk_kernel(
 
     weights = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0)
     weights = tl.where(k_mask, tl.sigmoid(weights), 0.0)
+    if MIN_K > 0:
+        # Rank unbiased scores, breaking ties by the original biased rank.
+        higher = (weights[None, :] > weights[:, None]) | (
+            (weights[None, :] == weights[:, None]) & (k_cols[None, :] < k_cols[:, None])
+        )
+        keep = tl.sum(higher.to(tl.int32), axis=1) < MIN_K
+        norm = weights / tl.sum(weights, axis=0)
+        if WEIGHT_THRESH > 0:
+            keep = keep | (norm >= WEIGHT_THRESH)
+        elif CUM_MASS > 0:
+            preceding = tl.sum(tl.where(higher, norm[None, :], 0.0), axis=1)
+            keep = keep | (preceding < CUM_MASS)
+        topk_ids = tl.where(keep, topk_ids, -1)
+        weights = tl.where(keep, weights, 0.0)
     weights = weights / tl.sum(weights, axis=0) * routed_scale
     if HAS_PADDING:
         is_padding = tl.load(is_padding_ptr + row)
@@ -109,6 +156,7 @@ def sigmoid_bias_topk(
     routed_scale: float,
     bias_space: RouterBiasSpace,
     is_padding: torch.Tensor | None = None,
+    pruning: _RoutePruning | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused sigmoid routing with load-balancing bias (logit or score space)."""
     num_tokens, num_experts = logits.shape
@@ -146,6 +194,9 @@ def sigmoid_bias_topk(
             BLOCK_K=max(triton.next_power_of_2(topk), 2),
             BITONIC=bitonic,
             HAS_PADDING=is_padding is not None,
+            MIN_K=pruning.min_k if pruning else 0,
+            CUM_MASS=pruning.cum_mass if pruning else 0.0,
+            WEIGHT_THRESH=pruning.weight_thresh if pruning else 0.0,
             num_warps=num_warps,
         )
     return topk_weights, topk_ids
@@ -161,6 +212,7 @@ def sigmoid_bias_routing(
     routed_scale: float,
     bias_space: RouterBiasSpace,
     is_padding: torch.Tensor | None = None,
+    pruning: _RoutePruning | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Custom routing function for `FusedMoEFactory` matching ML5 training."""
     del hidden_states
@@ -175,6 +227,7 @@ def sigmoid_bias_routing(
             routed_scale,
             bias_space,
             is_padding=is_padding,
+            pruning=pruning,
         )
     logits = gating_output.float()
     scores = torch.sigmoid(logits)
@@ -185,6 +238,19 @@ def sigmoid_bias_routing(
         keys = scores
     topk_ids = torch.topk(keys, k=topk, dim=-1).indices.to(torch.int32)
     topk_weights = scores.gather(1, topk_ids.long())
+    if pruning is not None:
+        weights, order = topk_weights.sort(dim=-1, descending=True, stable=True)
+        keep = torch.arange(topk, device=weights.device) < pruning.min_k
+        norm = weights / weights.sum(dim=-1, keepdim=True)
+        if pruning.weight_thresh > 0:
+            keep = keep | (norm >= pruning.weight_thresh)
+        elif pruning.cum_mass > 0:
+            keep = keep | (norm.cumsum(dim=-1) - norm < pruning.cum_mass)
+        keep = torch.empty_like(order, dtype=torch.bool).scatter_(
+            1, order, keep.expand_as(order)
+        )
+        topk_ids = topk_ids.masked_fill(~keep, -1)
+        topk_weights = topk_weights.masked_fill(~keep, 0.0)
     topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True) * routed_scale
     if is_padding is not None:
         topk_ids = topk_ids.masked_fill(is_padding[:, None], -1)
@@ -262,7 +328,10 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
             quant_config is not None
             and moe_config.moe_backend == "auto"
             and current_platform.is_cuda()
-            and (current_platform.is_device_capability(90) or current_platform.is_device_capability_family(120))
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(120)
+            )
         ):
             moe_config.moe_backend = "humming"
         if (
@@ -344,6 +413,7 @@ class MistralLatentMoE(nn.Module):
                 router_biases=self.router_biases,
                 routed_scale=routed_scale,
                 bias_space=bias_space,
+                pruning=_route_pruning(prefix, config),
             )
         else:
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"

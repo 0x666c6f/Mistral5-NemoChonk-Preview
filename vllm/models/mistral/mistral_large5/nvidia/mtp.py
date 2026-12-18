@@ -3,6 +3,7 @@
 """vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
 
 import copy
+import json
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -14,7 +15,8 @@ from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -27,6 +29,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.interfaces import (
+    LocalArgmaxMixin,
     MultiModalEmbeddings,
     SupportsMultiModalEmbeddings,
 )
@@ -48,6 +51,7 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAMetadata,
 )
 from vllm.platforms import current_platform
 
@@ -122,6 +126,25 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
         return out
 
 
+def _mtp_active_rows(
+    rows: torch.Tensor,
+    metadata: SparseMQAMetadata,
+    num_tokens: int,
+    num_spec_tokens: int,
+    full_graph: bool,
+) -> torch.Tensor | None:
+    num_reqs = metadata.block_table.shape[0]
+    if not 0 < num_reqs < num_tokens:
+        return None
+    if (
+        full_graph
+        and metadata.prefill is None
+        and num_tokens != num_reqs * (1 + num_spec_tokens)
+    ):
+        return None
+    return rows[:num_reqs]
+
+
 class MistralLarge5MTPDecoderLayer(nn.Module):
     """Single-residual-stream SparseMQA + MoE/dense decoder block for ML5 MTP."""
 
@@ -173,6 +196,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        active_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -180,8 +204,11 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
+        if active_rows is not None:
+            attn_out = attn_out[active_rows]
+            residual = residual[active_rows]
+        shortcut_in = residual if self.has_shortcut else None
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -219,6 +246,13 @@ class MistralLarge5MTPModel(nn.Module):
         super().__init__()
         self.config = config
         self.layer_offset = layer_offset
+        self.prefill_rows: torch.Tensor | None = None
+        self.num_spec_tokens = vllm_config.num_speculative_tokens
+        self.slice_rows = (
+            envs.VLLM_ML5_MTP_SLICE_ROWS == "1"
+            and config.num_hidden_layers == 1
+            and vllm_config.parallel_config.data_parallel_size == 1
+        )
         hidden_size = config.hidden_size
 
         # Placeholder replaced by `load_eagle_model` with the target's embeddings.
@@ -272,6 +306,9 @@ class MistralLarge5MTPModel(nn.Module):
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        self.prefill_rows = rows
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -291,18 +328,70 @@ class MistralLarge5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        active_rows = None
+        if (
+            self.slice_rows
+            and self.prefill_rows is not None
+            and not torch.compiler.is_compiling()
+        ):
+            ctx = get_forward_context()
+            layer_name = self.layers[str(self.layer_offset)].self_attn.attn.layer_name
+            metadata = ctx.attn_metadata
+            md = metadata.get(layer_name) if isinstance(metadata, dict) else None
+            if isinstance(md, SparseMQAMetadata):
+                active_rows = _mtp_active_rows(
+                    self.prefill_rows,
+                    md,
+                    x.shape[0],
+                    self.num_spec_tokens,
+                    ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL,
+                )
         residual: torch.Tensor | None = None
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
+            x, residual = layer(x, residual, active_rows)
         if residual is not None:
             x, _ = self.norm(x, residual)
         else:
             x = self.norm(x)
+        if active_rows is not None:
+            out = x.new_empty((hidden_states.shape[0], x.shape[1]))
+            # Padded slots gather the same row zero, so duplicate writes agree.
+            return out.index_copy_(0, active_rows, x)
         return x
 
 
-class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+def _load_shortlist(path: str, vocab_size: int) -> torch.Tensor:
+    if path.endswith(".json"):
+        with open(path) as f:
+            values = json.load(f)
+        if not isinstance(values, list) or not all(
+            type(i) is int and 0 <= i < vocab_size for i in values
+        ):
+            raise ValueError("Expected a list of in-range integer token IDs")
+        ids = torch.tensor(values, dtype=torch.int64, device="cpu")
+    elif path.endswith(".pt"):
+        ids = torch.load(path, map_location="cpu", weights_only=True)
+    else:
+        raise ValueError("ML5 MTP shortlist must be a .json or .pt file")
+    if (
+        not isinstance(ids, torch.Tensor)
+        or ids.dtype != torch.int64
+        or ids.ndim != 1
+        or not ids.numel()
+        or ids.numel() % 256
+        or ids[0] < 0
+        or ids[-1] >= vocab_size
+        or not torch.all(ids[1:] > ids[:-1])
+    ):
+        raise ValueError(
+            "ML5 MTP shortlist requires strictly increasing in-range int64 IDs "
+            "with nonzero length divisible by 256"
+        )
+    return ids
+
+
+class MistralLarge5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModalEmbeddings):
     """vLLM-native sequential MTP drafter for ML5 Nano and Flash."""
 
     has_own_embed_tokens = False
@@ -363,32 +452,57 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.quant_config = target_quant_config
 
         head_method = None
-        if envs.VLLM_ML5_MTP_INT4_HEAD:
+        vocab_size = draft_hf_config.vocab_size
+        shortlist = envs.VLLM_ML5_MTP_HEAD_SHORTLIST
+        if shortlist or envs.VLLM_ML5_MTP_INT4_HEAD:
             parallel = vllm_config.parallel_config
-            self.has_own_lm_head = (
+            can_quantize = (
                 parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
                 and vllm_config.lora_config is None
-                and not (envs.VLLM_ML5_ONLINE_INT4 and envs.VLLM_ML5_INT4_LM_HEAD)
             )
+            target_int4 = envs.VLLM_ML5_ONLINE_INT4 and envs.VLLM_ML5_INT4_LM_HEAD
+            if shortlist:
+                if (
+                    not can_quantize
+                    or speculative_config.draft_sample_method == "probabilistic"
+                ):
+                    raise ValueError(
+                        "ML5 MTP shortlist requires TP=PP=1, no LoRA and greedy drafts"
+                    )
+                ids = _load_shortlist(shortlist, vocab_size)
+                vocab_size = ids.numel()
+                indices = torch.arange(vocab_size, dtype=torch.int64)
+                ids = ids.to(indices.device)
+                self.register_buffer("shortlist_ids", ids, persistent=False)
+                self.draft_id_to_target_id = nn.Parameter(
+                    ids - indices, requires_grad=False
+                )
+                self.has_own_lm_head = True
+            else:
+                self.has_own_lm_head = can_quantize and not target_int4
             if self.has_own_lm_head:
                 if speculative_config.draft_lm_head_quantization is not None:
                     raise ValueError(
-                        "VLLM_ML5_MTP_INT4_HEAD cannot be combined with "
+                        "ML5 MTP INT4 head cannot be combined with "
                         "draft_lm_head_quantization"
                     )
-                head_method = Int4PerGroup32AsymLMHeadMethod(mse_clip=False)
+                head_method = Int4PerGroup32AsymLMHeadMethod(
+                    mse_clip=target_int4 and envs.VLLM_ML5_INT4_MSE_CLIP
+                )
         # Eagle replaces the placeholder when the drafter shares the head.
         self.lm_head = ParallelLMHead(
-            draft_hf_config.vocab_size,
+            vocab_size,
             draft_hf_config.hidden_size,
             quant_config=None,
             prefix=maybe_prefix(prefix, "lm_head"),
             quant_method=head_method,
         )
         self.logits_processor = LogitsProcessor(
-            draft_hf_config.vocab_size,
+            vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        if shortlist:
+            self.logits_processor.head_dtype = None
         # Pad smaller batches to this many rows so the lm_head runs as a GEMM, not
         # a slower 1-row GEMV (e.g. cuBLAS on sm_12x). 0 disables it.
         self.lm_head_pad_m = envs.VLLM_MTP_LM_HEAD_PAD_M
@@ -420,13 +534,26 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
+    def _pad_head_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        pad = self.lm_head_pad_m - hidden_states.shape[0]
+        return F.pad(hidden_states, (0, 0, 0, pad)) if pad > 0 else hidden_states
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        top = super().get_top_tokens(self._pad_head_input(hidden_states))
+        return top[: hidden_states.shape[0]]
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        num_rows = hidden_states.shape[0]
-        if num_rows >= self.lm_head_pad_m:
-            return self.logits_processor(self.lm_head, hidden_states)
-        padded = F.pad(hidden_states, (0, 0, 0, self.lm_head_pad_m - num_rows))
-        logits = self.logits_processor(self.lm_head, padded)
-        return None if logits is None else logits[:num_rows]
+        logits = self.logits_processor(
+            self.lm_head, self._pad_head_input(hidden_states)
+        )
+        if logits is None:
+            return None
+        if hidden_states.shape[0] < self.lm_head_pad_m:
+            logits = logits[: hidden_states.shape[0]]
+        if not hasattr(self, "shortlist_ids"):
+            return logits
+        full = logits.new_full((logits.shape[0], self.config.vocab_size), -torch.inf)
+        return full.index_copy_(1, self.shortlist_ids, logits)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_") or (
@@ -468,8 +595,16 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             prepared: Iterable[tuple[str, torch.Tensor]],
         ) -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in prepared:
-                if name == "lm_head.weight" and tensor.dtype != torch.bfloat16:
-                    raise ValueError("ML5 MTP INT4 head requires BF16 output.weight")
+                if name == "lm_head.weight":
+                    if tensor.dtype != torch.bfloat16:
+                        raise ValueError(
+                            "ML5 MTP INT4 head requires BF16 output.weight"
+                        )
+                    if hasattr(self, "shortlist_ids"):
+                        # INT4 zero points pack eight rows per word.
+                        tensor = tensor.index_select(
+                            0, self.shortlist_ids.to(tensor.device)
+                        )
                 yield name, tensor
 
         prepared = prepare_ml5_weights(
@@ -486,5 +621,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             and getattr(self.lm_head.quant_method, "kernel", None) is None
         ):
             raise ValueError("ML5 MTP INT4 head requires checkpoint output.weight")
+        if hasattr(self, "shortlist_ids"):
+            loaded.add("draft_id_to_target_id")
         loaded.add("model.embed_tokens.weight")
         return loaded
