@@ -64,8 +64,12 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
+from vllm.models.mistral.mistral_large5.nvidia.gdp_prefill_conv_pack import (
+    conv_pack_prefill,
+)
 from vllm.models.mistral.mistral_large5.nvidia.gdp_prefill_prep import (
     pack_prefill_qk,
+    pack_prefill_qkv,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
@@ -138,7 +142,9 @@ def _expand_householder_updates(
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    packed_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    packed_qk: tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | None = None,
     *,
     compact_q: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -148,7 +154,7 @@ def _expand_householder_updates(
     Only the first step applies the token's decay: the others get a zero
     log-decay, which is what the native model's -inf decay logits become after
     softplus. Only the last step reads the state with q. With `compact_q`,
-    queries have one row per token. `packed_qk` replaces q and k if supplied.
+    queries have one row per token. Packed inputs replace q, k and optionally v.
     """
     num_tokens, _, num_householder, _ = k.shape
     if packed_qk is None:
@@ -162,11 +168,17 @@ def _expand_householder_updates(
             prefill_q,
             k.transpose(1, 2).flatten(0, 1).unsqueeze(0),
         )
+    packed_v = (
+        packed_qk[2]
+        if len(packed_qk) == 3
+        else v.transpose(1, 2).flatten(0, 1).unsqueeze(0)
+    )
     expanded_g = g.new_zeros(num_tokens, num_householder, g.shape[1])
     expanded_g[:, 0] = g
     return (
-        *packed_qk,
-        v.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+        packed_qk[0],
+        packed_qk[1],
+        packed_v,
         expanded_g.flatten(0, 1).unsqueeze(0),
         beta.transpose(1, 2).flatten(0, 1).unsqueeze(0),
     )
@@ -206,6 +218,8 @@ def gated_delta_net_prefill(
     cu_seqlens_cpu: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    core_attn_out: torch.Tensor | None = None,
+    packed_qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated DeltaNet over packed sequences: each token applies its decay, then
     its num_householder delta-rule updates, then reads the state with q.
@@ -227,6 +241,8 @@ def gated_delta_net_prefill(
             `checkpoint_offsets[n]` tokens.
         checkpoint_offsets: [sequences] token offsets, 0 for none; only
             multiples of the 64-token chunk below the sequence length are stored.
+        core_attn_out: Flat contiguous destination for compact queries.
+        packed_qkv: Normalized compact queries, normalized keys and packed values.
 
     Returns:
         The outputs, [tokens, value_heads, value_dim], and the final states,
@@ -234,12 +250,19 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
-    compact_q = num_householder > 1 and envs.VLLM_ML5_GDP_PREFILL_FUSE
+    compact_q = packed_qkv is not None or (
+        num_householder > 1 and envs.VLLM_ML5_GDP_PREFILL_FUSE
+    )
     step_offsets, chunk_indices, chunk_offsets = _householder_chunk_metadata(
         cu_seqlens, num_householder, cu_seqlens_cpu
     )
     # Already L2-normalized when packed.
-    packed_qk = pack_prefill_qk(q, k, compact_q=compact_q)
+    if packed_qkv is not None:
+        packed_qk = packed_qkv
+    elif envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY:
+        packed_qk = pack_prefill_qkv(q, k, v, compact_q=compact_q)
+    else:
+        packed_qk = pack_prefill_qk(q, k, compact_q=compact_q)
     q, k, v, g, beta = _expand_householder_updates(
         q, k, v, g, beta, packed_qk, compact_q=compact_q
     )
@@ -260,6 +283,7 @@ def gated_delta_net_prefill(
         checkpoint_offsets=None
         if checkpoint_offsets is None
         else checkpoint_offsets * num_householder,
+        core_attn_out=core_attn_out if compact_q else None,
         output_stride=num_householder if compact_q else 1,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
@@ -883,6 +907,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             # o_norm runs over [tokens, local_v_heads * head_v_dim] rows: one
             # group of head_v_dim per local value head (vllm#67733 tiles them).
             rows_per_token=1,
+            stride_z_row=(self.q_dim + self.k_dim + self.v_dim + self.output_dim)
+            // self.tp_size
+            if envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY
+            else None,
             groups_per_row=self.local_v_heads,
             group_size=self.head_v_dim,
             x_dtype=vllm_config.model_config.dtype,
@@ -1561,7 +1589,22 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc = metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 
-        if metadata.num_prefills:
+        packed_qkv = None
+        if (
+            metadata.num_prefills
+            and envs.VLLM_ML5_GDP_PREFILL_CONV_PACK
+            and not self.prefills_in_cudnn
+            and (
+                self.local_k_heads,
+                self.local_v_heads,
+                self.num_householder,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+            == (24, 24, 3, 128, 64)
+        ):
+            packed_qkv = conv_pack_prefill(mixed_qkv, conv_weight, conv_state, metadata)
+        if metadata.num_prefills and packed_qkv is None:
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv.transpose(0, 1),
                 conv_weight,
@@ -1573,7 +1616,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 query_start_loc=query_start_loc,
                 metadata=metadata,
             ).transpose(0, 1)
-        else:
+        elif not metadata.num_prefills:
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
                 conv_state,
@@ -1655,7 +1698,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     )
                 return
             initial_state = ssm_state[prefill_indices]
-            initial_state[~prefill_has_state] = 0
+            initial_state.masked_fill_(~prefill_has_state.view(-1, 1, 1, 1), 0)
             g, beta = self._gates(
                 decay[num_decode_tokens:], beta_logits[num_decode_tokens:]
             )
@@ -1668,6 +1711,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 first = num_rows - initial_state.shape[0]
                 prefill_checkpoints = checkpoint_state[first:]
                 prefill_offsets = checkpoint.checkpoint_offsets[first:]
+            dest = output[num_decode_tokens:]
+            direct = (
+                envs.VLLM_ML5_GDP_PREFILL_ZERO_COPY
+                and (packed_qkv is not None or envs.VLLM_ML5_GDP_PREFILL_FUSE)
+                and self.num_householder > 1
+                and dest.is_contiguous()
+                and dest.dtype == q.dtype
+            )
             prefill_output, final_state = gated_delta_net_prefill(
                 q[num_decode_tokens:],
                 k[num_decode_tokens:],
@@ -1679,8 +1730,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 cu_seqlens_cpu=metadata.prefill_query_start_loc_cpu,
                 checkpoint_state=prefill_checkpoints,
                 checkpoint_offsets=prefill_offsets,
+                packed_qkv=packed_qkv,
+                core_attn_out=dest.view(-1) if direct else None,
             )
-            output[num_decode_tokens:] = prefill_output
+            if not direct:
+                dest.copy_(prefill_output)
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
             if checkpoint is not None:
                 self._checkpoint_exporter.export(
