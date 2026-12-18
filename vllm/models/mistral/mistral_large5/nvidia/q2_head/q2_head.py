@@ -86,6 +86,7 @@ def _int4_g32_rescore_scatter_kernel(
     out_ptr,
     margin,
     CAP: tl.constexpr,
+    DUAL: tl.constexpr,
     VOCAB: tl.constexpr,
     ROUND_BF16_OUT: tl.constexpr,
 ):
@@ -99,6 +100,10 @@ def _int4_g32_rescore_scatter_kernel(
 
     score = tl.load(scores_ptr + row * CAP + rank)
     best = tl.load(scores_ptr + row * CAP)
+    if DUAL:
+        # Widen when fewer than 16 candidates meet the narrow cutoff.
+        sixteenth = tl.load(scores_ptr + row * CAP + 15)
+        margin = tl.where(sixteenth < best - 3.5, 7.5, 3.5)
     valid = (score > -float("inf")) & ((rank < 16) | (score >= best - margin))
     if not valid:
         return
@@ -201,6 +206,7 @@ class Q2Head:
             result,
             float(margin),
             CAP=cap,
+            DUAL=cap >= 16 and os.getenv("VLLM_ML5_Q2_HEAD_DUAL") == "1",
             VOCAB=approximate.shape[1],
             ROUND_BF16_OUT=round_bf16_out,
             num_warps=4,

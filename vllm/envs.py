@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     VLLM_ML5_MTP_INT4_HEAD: bool = False
     VLLM_ML5_MTP_HEAD_SHORTLIST: str = ""
     VLLM_ML5_Q2_HEAD: str = ""
+    VLLM_ML5_Q2_HEAD_DUAL: bool = False
     VLLM_ML5_Q2_HEAD_MARGIN: float = 10.0
     VLLM_ML5_Q2_HEAD_CAP: int = 512
     VLLM_ML5_Q2_HEAD_AUDIT: int = 0
@@ -1429,6 +1430,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_MTP_HEAD_SHORTLIST": lambda: os.getenv("VLLM_ML5_MTP_HEAD_SHORTLIST", ""),
     # Opt-in 2-bit lm_head screen + exact INT4-g32 rescore ("1"/"auto" or .pt path).
     "VLLM_ML5_Q2_HEAD": lambda: os.getenv("VLLM_ML5_Q2_HEAD", ""),
+    "VLLM_ML5_Q2_HEAD_DUAL": lambda: os.getenv("VLLM_ML5_Q2_HEAD_DUAL") == "1",
     "VLLM_ML5_Q2_HEAD_MARGIN": lambda: float(
         os.getenv("VLLM_ML5_Q2_HEAD_MARGIN", "10.0")
     ),
