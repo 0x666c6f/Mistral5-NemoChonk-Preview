@@ -14,6 +14,8 @@ import torch
 import vllm.models.mistral.mistral_large5.nvidia.gdp_prefill_prep as prep
 from vllm.models.mistral.mistral_large5.nvidia.gdp import _expand_householder_updates
 from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 
 H, R, D = prep.HEADS, prep.UPDATES, prep.KEY_DIM
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
@@ -78,14 +80,20 @@ def _assert_matches(actual: torch.Tensor, expected: torch.Tensor) -> None:
 @requires_kernel
 @pytest.mark.parametrize("num_tokens", [1, 21, 511, 512, 522])
 @pytest.mark.parametrize("layout", ["split", "transposed"])
-def test_pack_matches_expansion_and_l2norm(num_tokens: int, layout: str):
+@pytest.mark.parametrize("compact_q", [False, True])
+def test_pack_matches_expansion_and_l2norm(
+    num_tokens: int, layout: str, compact_q: bool
+):
     q, k = _qk(num_tokens, layout)
     expected_q, expected_k = _reference(q, k)
-    packed_q, packed_k = prep._pack_qk(q, k)
+    packed_q, packed_k = prep._pack_qk(q, k, compact_q=compact_q)
+    if compact_q:
+        expected_q = expected_q[:, R - 1 :: R]
+    else:
+        # Only the last update of each token reads the state with q.
+        assert not packed_q.view(num_tokens, R, H, D)[:, :-1].any()
     _assert_matches(packed_q, expected_q)
     _assert_matches(packed_k, expected_k)
-    # Only the last update of each token reads the state with q.
-    assert not packed_q.view(num_tokens, R, H, D)[:, :-1].any()
 
 
 @pytest.fixture
@@ -163,6 +171,43 @@ def test_expansion_takes_packed_qk():
     assert packed[0] is packed_qk[0] and packed[1] is packed_qk[1]
     for actual, expected in zip(packed[2:], unpacked[2:]):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("updates", [2, 3, 5])
+@pytest.mark.parametrize("offset_dtype", [torch.int32, torch.int64])
+def test_compact_query_rows_match_expanded_chunk_layout(
+    updates: int, offset_dtype: torch.dtype
+):
+    # Include empty sequences and spans on both sides of 64-step boundaries.
+    lengths = [0, 1, 21, 22, 0, 42, 43, 64, 65, 127, 0]
+    cu_seqlens = torch.tensor([0, *lengths], dtype=offset_dtype, device="cpu").cumsum(
+        0, dtype=offset_dtype
+    )
+    cu_steps = cu_seqlens * updates
+    chunk_size = FLA_CHUNK_SIZE
+    query_rows = (chunk_size + updates - 1) // updates
+    query_tile = max(16, 1 << (query_rows - 1).bit_length())
+    written = []
+    for seq, chunk in prepare_chunk_indices(cu_steps, chunk_size).tolist():
+        bos, eos = cu_steps[seq : seq + 2].tolist()
+        start = bos + chunk * chunk_size
+        end = min(start + chunk_size, eos)
+        # Reference: retain the final step of each token from the dense tile.
+        expected = [
+            (step // updates, step - start)
+            for step in range(start, end)
+            if step % updates == updates - 1
+        ]
+        first_query = start // updates
+        actual = []
+        for token in range(first_query, first_query + query_tile):
+            step = (token + 1) * updates - 1
+            if step < end:
+                actual.append((token, step - start))
+                written.append(token)
+        assert actual == expected
+
+    assert written == list(range(sum(lengths)))
 
 
 def test_sources_compile():
