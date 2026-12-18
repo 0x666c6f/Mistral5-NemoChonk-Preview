@@ -229,6 +229,7 @@ if TYPE_CHECKING:
     VLLM_ML5_FAST_GDP_DECODE: bool = False
     VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
     VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT: bool = False
+    VLLM_ML5_GDP_PREFILL_FUSE: bool = False
     VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1839,6 +1840,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the scheduler need not split prefills at them.
     "VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT": lambda: (
         os.getenv("VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT", "0").lower() in ("true", "1")
+    ),
+    # Keep queries and outputs compact across Householder updates in ML5's FLA prefill.
+    "VLLM_ML5_GDP_PREFILL_FUSE": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_FUSE", "0").lower() in ("true", "1")
     ),
     # SM121 Humming MoE tuning preset for the ML5 routed experts: "1"/"stages"/
     # "sm121_v1" deepens pipelines and avoids the spilling 128-row tile;

@@ -139,21 +139,27 @@ def _expand_householder_updates(
     g: torch.Tensor,
     beta: torch.Tensor,
     packed_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    compact_q: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Lay out each token's Householder updates as consecutive steps of the gated
     delta rule, in the kernels' [1, steps, heads, dim] layout.
 
     Only the first step applies the token's decay: the others get a zero
     log-decay, which is what the native model's -inf decay logits become after
-    softplus. Only the last step reads the state with q. `packed_qk`, the q and
-    k already in this layout, replaces their expansion.
+    softplus. Only the last step reads the state with q. With `compact_q`,
+    queries have one row per token. `packed_qk` replaces q and k if supplied.
     """
     num_tokens, _, num_householder, _ = k.shape
     if packed_qk is None:
-        expanded_q = q.new_zeros(num_tokens, num_householder, *q.shape[1:])
-        expanded_q[:, -1] = q
+        if compact_q:
+            prefill_q = q.unsqueeze(0)
+        else:
+            expanded_q = q.new_zeros(num_tokens, num_householder, *q.shape[1:])
+            expanded_q[:, -1] = q
+            prefill_q = expanded_q.flatten(0, 1).unsqueeze(0)
         packed_qk = (
-            expanded_q.flatten(0, 1).unsqueeze(0),
+            prefill_q,
             k.transpose(1, 2).flatten(0, 1).unsqueeze(0),
         )
     expanded_g = g.new_zeros(num_tokens, num_householder, g.shape[1])
@@ -228,12 +234,15 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
+    compact_q = num_householder > 1 and envs.VLLM_ML5_GDP_PREFILL_FUSE
     step_offsets, chunk_indices, chunk_offsets = _householder_chunk_metadata(
         cu_seqlens, num_householder, cu_seqlens_cpu
     )
     # Already L2-normalized when packed.
-    packed_qk = pack_prefill_qk(q, k)
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta, packed_qk)
+    packed_qk = pack_prefill_qk(q, k, compact_q=compact_q)
+    q, k, v, g, beta = _expand_householder_updates(
+        q, k, v, g, beta, packed_qk, compact_q=compact_q
+    )
     output, final_state = chunk_gated_delta_rule(
         q=q,
         k=k,
@@ -251,8 +260,11 @@ def gated_delta_net_prefill(
         checkpoint_offsets=None
         if checkpoint_offsets is None
         else checkpoint_offsets * num_householder,
+        output_stride=num_householder if compact_q else 1,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
+    if compact_q:
+        return output[0], final_state
     return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
 
 
