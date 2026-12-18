@@ -153,6 +153,7 @@ if TYPE_CHECKING:
     VLLM_ML5_ONLINE_INT4: bool = False
     VLLM_ML5_INT4_LM_HEAD: bool = False
     VLLM_ML5_MTP_INT4_HEAD: bool = False
+    VLLM_ML5_MTP_SLICE_ROWS: Literal["0", "1"] = "0"
     VLLM_ML5_INT4_GROUP_SIZE: Literal["16", "32"] = "32"
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
@@ -1397,6 +1398,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_ML5_ONLINE_INT4, also quantize the shared target/MTP lm_head.
     "VLLM_ML5_INT4_LM_HEAD": lambda: (
         os.getenv("VLLM_ML5_INT4_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    # Run the single-layer MTP FFN only on sampled rows after cache writes.
+    "VLLM_ML5_MTP_SLICE_ROWS": env_with_choices(
+        "VLLM_ML5_MTP_SLICE_ROWS", "0", ["0", "1"]
     ),
     # Quantize a private ML5 MTP head from the BF16 checkpoint (TP=1, PP=1).
     "VLLM_ML5_MTP_INT4_HEAD": lambda: (
