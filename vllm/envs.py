@@ -232,6 +232,7 @@ if TYPE_CHECKING:
     VLLM_ML5_GDP_PREFILL_FUSE: bool = False
     VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_ML5_MOE_3BIT_MODE: Literal["off", "emulate", "uint3", "fp3"] = "off"
+    VLLM_ML5_MOE_3BIT_HADAMARD: int = 0
     VLLM_ML5_MOE_3BIT_PROTECT_LAYERS: str = "0,1,26,27"
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1847,9 +1848,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_GDP_PREFILL_FUSE": lambda: (
         os.getenv("VLLM_ML5_GDP_PREFILL_FUSE", "0").lower() in ("true", "1")
     ),
-    # Emulate 3-bit routed experts at load time. Native uint3/fp3 are reserved.
     "VLLM_ML5_MOE_3BIT_MODE": env_with_choices(
         "VLLM_ML5_MOE_3BIT_MODE", "off", ["off", "emulate", "uint3", "fp3"]
+    ),
+    "VLLM_ML5_MOE_3BIT_HADAMARD": lambda: int(
+        env_with_choices("VLLM_ML5_MOE_3BIT_HADAMARD", "0", ["0", "32", "64", "128"])()
+        or "0"
     ),
     # Comma-separated target layer indices to keep at MXFP4, or "none".
     "VLLM_ML5_MOE_3BIT_PROTECT_LAYERS": lambda: os.getenv(

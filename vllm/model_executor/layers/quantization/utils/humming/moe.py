@@ -481,11 +481,31 @@ def _process_single_sublayer(
     if force_weight_schema is not None and current_weight_schema != force_weight_schema:
         source_tensors = _extract_sublayer_tensors(layer, sublayer_name)
 
-        tensors = current_weight_schema.requant_tensors(
-            tensors=source_tensors,
-            target_weight_schema=force_weight_schema,
-            param_dtype=param_dtype,
-        )
+        if (
+            current_weight_schema.b_dtype.num_bits == 4
+            and force_weight_schema.b_dtype.num_bits == 3
+        ):
+            # Bound FP32 scratch while writing straight into packed expert storage.
+            tensors = {}
+            for start in range(0, num_experts, 8):
+                chunk = slice(start, start + 8)
+                packed = current_weight_schema.requant_tensors(
+                    {
+                        k: v[chunk]
+                        for k, v in source_tensors.items()
+                        if k != current_input_schema.static_tensor_scale_name
+                    },
+                    force_weight_schema,
+                    param_dtype,
+                )
+                for key, value in packed.items():
+                    if key not in tensors:
+                        tensors[key] = value.new_empty((num_experts, *value.shape[1:]))
+                    tensors[key][chunk].copy_(value)
+        else:
+            tensors = current_weight_schema.requant_tensors(
+                source_tensors, force_weight_schema, param_dtype
+            )
         name = current_input_schema.static_tensor_scale_name
         if name is not None:
             tensors[name] = source_tensors[name]
