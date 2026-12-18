@@ -196,17 +196,62 @@ class MistralLarge5MTPTrainable(nn.Module):
 
 
 @torch.no_grad()
-def sanity(model, data):
-    h = model(data)
-    greedy = torch.cat(
-        [F.linear(chunk, model.w["output.weight"]).argmax(-1) for chunk in h.split(128)]
-    )
-    matches = (greedy == data["draft_ids"][:-1]).sum().item()
-    agreement = matches / len(greedy)
-    print(f"Step 0 vLLM draft agreement {agreement:.2%} ({matches}/{len(greedy)})")
-    # BF16 matmuls on dequantized weights approximate the packed inference kernels.
-    if agreement <= 0.95:
-        raise ValueError("Step 0 draft agreement must exceed 95%")
+def sanity(model, paths, shortlist, device):
+    weight = model.w["output.weight"]
+    if shortlist is not None:
+        weight = weight.index_select(0, shortlist)
+    for path in paths:
+        data = load_file(path, device=device)
+        reference = data.get("served_draft_ids")
+        if reference is None or reference.shape != (len(data["input_ids"]) - 1,):
+            raise ValueError(f"{path}: replay with the updated collector for sanity")
+        if shortlist is not None and not torch.isin(reference.long(), shortlist).all():
+            raise ValueError(f"{path}: draft reference disagrees with the shortlist")
+        greedy = torch.cat(
+            [F.linear(chunk, weight).argmax(-1) for chunk in model(data).split(128)]
+        )
+        if shortlist is not None:
+            greedy = shortlist[greedy]
+        matches = (greedy == reference).sum().item()
+        agreement = matches / len(greedy)
+        print(
+            f"Step 0 vLLM draft agreement {agreement:.2%} "
+            f"({matches}/{len(greedy)}) {path}",
+            flush=True,
+        )
+        # BF16 matmuls on dequantized weights approximate packed inference kernels.
+        if agreement <= 0.95:
+            raise ValueError("Step 0 draft agreement must exceed 95%")
+
+
+@torch.no_grad()
+def validate(model, files, shortlist, device):
+    agree = agree_s = n = 0
+    loss_sum = 0.0
+    for f in files:
+        data = load_file(f, device=device)
+        h = model(data)
+        for hc, ids, teacher in zip(
+            h.split(128),
+            data["teacher_ids"][1:].split(128),
+            data["teacher_logits"][1:].split(128),
+        ):
+            logits = F.linear(hc, model.w["output.weight"]).float()
+            tgt = ids[:, 0]
+            agree += (logits.argmax(-1) == tgt).sum().item()
+            if shortlist is not None:
+                pred = shortlist[logits[:, shortlist].argmax(-1)]
+                agree_s += (pred == tgt).sum().item()
+            n += len(tgt)
+            loss_sum += model.loss(hc, ids, teacher).item()
+    res = {
+        "val_loss_per_token": loss_sum / max(n, 1),
+        "val_top1_vs_teacher_top1": agree / max(n, 1),
+        "tokens": n,
+    }
+    if shortlist is not None:
+        res["val_top1_shortlist_vs_teacher_top1"] = agree_s / max(n, 1)
+    return res
 
 
 def main():
@@ -220,17 +265,34 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--val", type=Path, default=None)
+    parser.add_argument("--shortlist", type=Path, default=None)
+    parser.add_argument(
+        "--sanity-data", type=Path, nargs="+", help="Fresh vLLM draft captures"
+    )
     args = parser.parse_args()
     files = sorted(args.data.glob("*.safetensors"))
     if not files or min(args.epochs, args.batch_size) < 1:
         parser.error("Need captured sequences and positive epochs and batch size")
     model = MistralLarge5MTPTrainable(args.model, args.device)
-    sanity(model, load_file(files[0], device=args.device))
+    shortlist = (
+        torch.tensor(json.loads(args.shortlist.read_text()), device=args.device)
+        if args.shortlist
+        else None
+    )
+    sanity(model, args.sanity_data or files[:1], shortlist, args.device)
+    val_files = sorted(args.val.glob("*.safetensors")) if args.val else []
+    history = []
+    if val_files:
+        r = validate(model, val_files, shortlist, args.device)
+        r["epoch"] = 0
+        history.append(r)
+        print("VAL", json.dumps(r), flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     steps = math.ceil(len(files) / args.batch_size) * args.epochs
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps)
     rng = random.Random(42)
-    for _ in range(args.epochs):
+    for ep in range(1, args.epochs + 1):
         rng.shuffle(files)
         for start in range(0, len(files), args.batch_size):
             batch = [
@@ -242,7 +304,7 @@ def main():
             total = 0
             for data in batch:
                 h = model(data)
-                # Teacher row P+1 predicts P+2. Keep the full-vocabulary CE normalizer.
+                # Teacher row P+1 predicts P+2. Normalize CE over the vocabulary.
                 loss = (
                     sum(
                         checkpoint(model.loss, *chunk, use_reentrant=False)
@@ -259,8 +321,21 @@ def main():
             nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             schedule.step()
-            print(f"Step {schedule.last_epoch}/{steps} loss {total.item():.5f}")
+            print(
+                f"Step {schedule.last_epoch}/{steps} loss {total.item():.5f}",
+                flush=True,
+            )
+        model.export(args.output.with_suffix(f".ep{ep}.safetensors"))
+        if val_files:
+            r = validate(model, val_files, shortlist, args.device)
+            r["epoch"] = ep
+            history.append(r)
+            print("VAL", json.dumps(r), flush=True)
     model.export(args.output)
+    if history:
+        Path(str(args.output) + ".history.json").write_text(
+            json.dumps(history, indent=1)
+        )
 
 
 if __name__ == "__main__":

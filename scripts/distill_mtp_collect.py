@@ -10,11 +10,12 @@ Use the complete evaluation prompt lists, including any held-out variants.
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 
 def smoke_prompts():
@@ -71,8 +72,13 @@ def prompts(args):
 def capture(llm, ids):
     from vllm import SamplingParams
     from vllm.models.mistral.mistral_large5.nvidia.model import MistralLarge5Model
-    from vllm.models.mistral.mistral_large5.nvidia.mtp import MistralLarge5MTPModel
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
+    def get_models(worker):
+        return worker.get_model(), worker.model_runner.speculator
+
+    ((target, speculator),) = llm.collective_rpc(get_models)
+    draft = speculator.model
     states = {}
 
     def record(cls):
@@ -86,33 +92,40 @@ def capture(llm, ids):
 
         return patch.object(cls, "forward", wrapped)
 
-    # Single unchunked prefill. MTP shifts the input IDs by one internally.
-    with record(MistralLarge5Model), record(MistralLarge5MTPModel):
+    # Materialize all prefill rows for offline scoring. Serving only needs the
+    # final row, and leaves the other MTP outputs unwritten when slicing rows.
+    with (
+        record(MistralLarge5Model),
+        record(type(draft.model)),
+        patch.object(draft.model, "slice_rows", False),
+    ):
         llm.generate(
             [{"prompt_token_ids": ids}],
             SamplingParams(temperature=0, max_tokens=2),
             use_tqdm=False,
         )
     h = states[MistralLarge5Model].bfloat16()
-    draft = states[MistralLarge5MTPModel].bfloat16()
-
-    def project(model):
-        values, indices, greedy = [], [], []
-        for chunk in h.split(128):
-            v, i = model.compute_logits(chunk).topk(32)
-            values.append(v.bfloat16())
-            indices.append(i.int())
-        for chunk in draft.split(128):
-            greedy.append(model.compute_logits(chunk).argmax(-1).int())
-        return torch.cat(values), torch.cat(indices), torch.cat(greedy)
-
-    ((logits, top_ids, draft_ids),) = llm.apply_model(project)
+    # Row P conditions on the input token at P+1. The final row conditions
+    # on a newly sampled token, which is outside the saved input sequence.
+    h_draft = states[type(draft.model)][:-1]
+    values, indices = [], []
+    for chunk in h.split(128):
+        v, i = target.compute_logits(chunk).topk(32)
+        values.append(v.bfloat16())
+        indices.append(i.int())
+    greedy = []
+    for chunk in h_draft.split(128):
+        if speculator.use_local_argmax_reduction:
+            ids_chunk = speculator.get_draft_top_tokens(chunk, 0)
+        else:
+            ids_chunk = greedy_argmax(speculator.compute_draft_logits(chunk, 0))
+        greedy.append(ids_chunk.int())
     return dict(
         input_ids=torch.tensor(ids, dtype=torch.int32),
         h_target=h.cpu(),
-        teacher_logits=logits.cpu(),
-        teacher_ids=top_ids.cpu(),
-        draft_ids=draft_ids.cpu(),
+        teacher_logits=torch.cat(values).cpu(),
+        teacher_ids=torch.cat(indices).cpu(),
+        served_draft_ids=torch.cat(greedy).cpu(),
     )
 
 
@@ -124,8 +137,13 @@ def main():
     for flag in ("--prompts", "--gsm8k-test", "--nc-opt-bench"):
         parser.add_argument(flag, type=Path)
     parser.add_argument("--max-tokens", type=int, default=224)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--replay", type=Path, nargs="+", help="Replay saved token IDs")
     args = parser.parse_args()
-    texts = prompts(args)
+    if args.batch < 1 or args.limit < 0:
+        parser.error("--batch must be positive and --limit must be nonnegative")
+    texts = [] if args.replay else prompts(args)
     args.out.mkdir(parents=True, exist_ok=True)
     if list(args.out.glob("*.safetensors")):
         raise ValueError("Use an empty output directory")
@@ -155,18 +173,39 @@ def main():
         enable_prefix_caching=False,
         speculative_config={"method": "mtp", "num_speculative_tokens": 1},
     )
-    outputs = llm.chat(
-        [[{"role": "user", "content": p}] for p in texts],
-        SamplingParams(temperature=0, max_tokens=args.max_tokens),
-    )
+    if args.replay:
+        for i, path in enumerate(args.replay):
+            ids = load_file(path)["input_ids"].tolist()
+            if not 4 <= len(ids) <= 2048:
+                raise ValueError(f"{path}: replay requires 4 to 2048 tokens")
+            save_file(capture(llm, ids), args.out / f"{i:06}.safetensors")
+            print(f"Replayed {path} ({len(ids)} tokens)", flush=True)
+        return
+    if args.limit:
+        texts = texts[: args.limit]
     total = 0
-    for i, out in enumerate(outputs):
-        ids = list(out.prompt_token_ids) + list(out.outputs[0].token_ids)
-        if len(ids) > 2048:
-            raise ValueError("Shorten prompts or continuations to fit MTP index_topk")
-        save_file(capture(llm, ids), args.out / f"{i:06}.safetensors")
-        total += len(ids)
-    print(f"Captured {total} tokens from {len(outputs)} sequences")
+    skipped = 0
+    t0 = time.time()
+    for b0 in range(0, len(texts), args.batch):
+        outputs = llm.chat(
+            [[{"role": "user", "content": p}] for p in texts[b0 : b0 + args.batch]],
+            SamplingParams(temperature=0, max_tokens=args.max_tokens),
+            use_tqdm=False,
+        )
+        for j, out in enumerate(outputs):
+            i = b0 + j
+            ids = list(out.prompt_token_ids) + list(out.outputs[0].token_ids)
+            if not 4 <= len(ids) <= 2048:
+                skipped += 1
+                continue
+            save_file(capture(llm, ids), args.out / f"{i:06}.safetensors")
+            total += len(ids)
+        print(
+            f"progress {min(b0 + args.batch, len(texts))}/{len(texts)} "
+            f"tokens={total} skipped={skipped} elapsed={time.time() - t0:.0f}s",
+            flush=True,
+        )
+    print(f"Captured {total} tokens from {len(texts) - skipped} sequences")
 
 
 if __name__ == "__main__":
