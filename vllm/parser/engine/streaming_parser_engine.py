@@ -5,9 +5,12 @@ incremental lexing, and state-machine-driven semantic event emission."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
+import vllm.envs as envs
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import (
     CONTENT_TERMINAL,
@@ -87,6 +90,25 @@ def _build_drop_info(
     )
 
 
+_DROP_INFO_CACHE_SIZE = 64
+# Entries pin (config, tokenizer) so their ids cannot be reused while cached.
+_DROP_INFO_CACHE: dict[tuple[int, int], tuple[ParserEngineConfig, Any, _DropInfo | None]] = {}
+_DROP_INFO_CACHE_LOCK = threading.Lock()
+
+
+def _get_drop_info(config: ParserEngineConfig, tokenizer) -> _DropInfo | None:
+    if not envs.VLLM_PARSER_DROP_INFO_CACHE:
+        return _build_drop_info(config, tokenizer)
+    key = (id(config), id(tokenizer))
+    with _DROP_INFO_CACHE_LOCK:
+        if (entry := _DROP_INFO_CACHE.get(key)) is None:
+            if len(_DROP_INFO_CACHE) >= _DROP_INFO_CACHE_SIZE:
+                del _DROP_INFO_CACHE[next(iter(_DROP_INFO_CACHE))]
+            drop_info = _build_drop_info(config, tokenizer)
+            entry = _DROP_INFO_CACHE[key] = (config, tokenizer, drop_info)
+        return entry[2]
+
+
 class StreamingParserEngine:
     """Consumes `(delta_text, delta_token_ids)` pairs and produces a
     stream of `SemanticEvent` instances.
@@ -131,7 +153,7 @@ class StreamingParserEngine:
 
         drop_info: _DropInfo | None = None
         if tokenizer is not None:
-            drop_info = _build_drop_info(config, tokenizer)
+            drop_info = _get_drop_info(config, tokenizer)
 
         lexer_shape = config.lexer_shape
         if drop_info is not None:
