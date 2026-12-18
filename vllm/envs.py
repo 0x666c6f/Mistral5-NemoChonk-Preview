@@ -157,6 +157,7 @@ if TYPE_CHECKING:
     VLLM_ML5_KEEP_ATTN: bool = False
     VLLM_ML5_KEEP_LATENT: bool = False
     VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
+    VLLM_PARSER_DROP_INFO_CACHE: bool = False
     VLLM_MTP_LM_HEAD_PAD_M: int = 0
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
@@ -1413,6 +1414,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (block_m 64 and 192) less deeply.
     "VLLM_ML5_HUMMING_MXFP8_TILE_FIX": lambda: (
         os.getenv("VLLM_ML5_HUMMING_MXFP8_TILE_FIX", "0").lower() in ("true", "1")
+    ),
+    # Reuse the streaming parser's special-token drop lexer across requests
+    # sharing the same parser config and tokenizer.
+    "VLLM_PARSER_DROP_INFO_CACHE": lambda: (
+        os.getenv("VLLM_PARSER_DROP_INFO_CACHE", "0").lower() in ("true", "1")
     ),
     # Zero-pad smaller ML5 MTP lm_head batches to this many rows (0: off).
     "VLLM_MTP_LM_HEAD_PAD_M": lambda: int(os.getenv("VLLM_MTP_LM_HEAD_PAD_M", "0")),
@@ -2807,6 +2813,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
+        # Output-parser setup cache; does not affect compiled graphs.
+        "VLLM_PARSER_DROP_INFO_CACHE",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
     }
