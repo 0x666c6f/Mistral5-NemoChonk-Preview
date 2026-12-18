@@ -154,6 +154,10 @@ if TYPE_CHECKING:
     VLLM_ML5_INT4_LM_HEAD: bool = False
     VLLM_ML5_MTP_INT4_HEAD: bool = False
     VLLM_ML5_MTP_HEAD_SHORTLIST: str = ""
+    VLLM_ML5_Q2_HEAD: str = ""
+    VLLM_ML5_Q2_HEAD_MARGIN: float = 10.0
+    VLLM_ML5_Q2_HEAD_CAP: int = 512
+    VLLM_ML5_Q2_HEAD_AUDIT: int = 0
     VLLM_ML5_MTP_SLICE_ROWS: Literal["0", "1"] = "0"
     VLLM_ML5_INT4_GROUP_SIZE: Literal["16", "32"] = "32"
     VLLM_ML5_INT4_MSE_CLIP: bool = False
@@ -1423,6 +1427,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Sorted target token IDs for a private INT4 MTP head (JSON or PT).
     "VLLM_ML5_MTP_HEAD_SHORTLIST": lambda: os.getenv("VLLM_ML5_MTP_HEAD_SHORTLIST", ""),
+    # Opt-in 2-bit lm_head screen + exact INT4-g32 rescore ("1"/"auto" or .pt path).
+    "VLLM_ML5_Q2_HEAD": lambda: os.getenv("VLLM_ML5_Q2_HEAD", ""),
+    "VLLM_ML5_Q2_HEAD_MARGIN": lambda: float(
+        os.getenv("VLLM_ML5_Q2_HEAD_MARGIN", "10.0")
+    ),
+    "VLLM_ML5_Q2_HEAD_CAP": lambda: int(os.getenv("VLLM_ML5_Q2_HEAD_CAP", "512")),
+    "VLLM_ML5_Q2_HEAD_AUDIT": lambda: int(os.getenv("VLLM_ML5_Q2_HEAD_AUDIT", "0")),
     # Input channels per scale of the online INT4 weights.
     "VLLM_ML5_INT4_GROUP_SIZE": env_with_choices(
         "VLLM_ML5_INT4_GROUP_SIZE", "32", ["16", "32"]
