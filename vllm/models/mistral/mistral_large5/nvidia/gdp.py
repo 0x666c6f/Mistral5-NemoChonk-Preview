@@ -58,6 +58,9 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
 )
+from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
+    try_gdp_decode_triton,
+)
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
@@ -1378,7 +1381,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     ) -> None:
         """The delta rule over convolved windows of tokens, in Cake when it runs
         their width and every window is full. Ragged windows, where a proposer
-        drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
+        drafted fewer tokens, use the offsets from `query_start_loc`.
         Updates their slots and writes their outputs in place. `beta_logits` are
         [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
         update-major k and v instead of `mixed_qkv`; `window_slots` are the
@@ -1408,6 +1411,23 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
             return
         g, beta = self._gates(decay, beta_logits)
+        if (
+            envs.VLLM_ML5_FAST_GDP_DECODE
+            and current_platform.is_cuda()
+            and try_gdp_decode_triton(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_state,
+                state_indices,
+                query_start_loc,
+                num_accepted_tokens,
+                output,
+            )
+        ):
+            return
         output.copy_(
             gated_delta_net_decode(
                 q,
