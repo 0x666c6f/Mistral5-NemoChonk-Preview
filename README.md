@@ -18,22 +18,47 @@ All numbers below: **one DGX Spark**, official MXFP4 checkpoint, MTP speculative
 | **INT4-g32, Pass 3 mix** | **62.57** (3.17×) | **118.6 ms** | **180.04** (1.97×) | **3,138.5** | **1.982 s** | PASS (7.53 s) |
 | INT4-g32, Pass 2 mix (best decode) | 63.58 (3.22×) | 121.9 ms | 182.80 (2.00×) | 3,075.9 | 2.180 s | PASS (7.45 s) |
 | **8-bit (MXFP8 trunk + FP8 target `lm_head` + INT4 MTP draft head), Pass 3 mix** | **48.72** (2.47×) | **145.6 ms** | **163.93** (1.79×) | **3,307.8** | **1.941 s** | PASS (7.60 s) |
-| TensorFold `feat/mistral5` (native MXFP4, MTP-3 built-in), same suite | 38.14 | 151.0 ms | 117.20 | 2,428.6 | — | — |
+| TensorFold [`feat/mistral5`](https://github.com/davidkinnes/TensorFold) (native MXFP4, MTP-3 built-in), same suite | 38.14 | 151.0 ms | 117.20 | 2,428.6 | — | — |
 
 - Pass 3 trades about 1–1.5% of decode throughput for a much faster prefill (6.9K prefill 2.180 s → 1.982 s on INT4, 2.135 s → 1.941 s on 8-bit) and a lower c1 TTFT. Use Pass 2 mix if you only care about decode.
 - Every mix passed the quality gates (math, strict JSON, Python, tool calling) and the 17K-token needle test.
 
-### Same benchmark script as tonyd2wild (`bench_categories_mistral.py`, 24 prompts, temperature 0, decode-only median, MTP=3)
+### Same benchmark script as [tonyd2wild](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (`bench_categories_mistral.py`, 24 prompts, temperature 0, decode-only median, MTP=3)
 
 | Configuration | c1 decode median tok/s | c1 TTFT median | c4 aggregate tok/s | c1 auto score |
 | --- | ---: | ---: | ---: | ---: |
 | **This fork — INT4-g32 Pass 3, MTP=3** | **77.8** (77.3 excl. summaries) | **0.17 s** | **91.3** | 0.917 |
 | **This fork — 8-bit Pass 3, MTP=3** | **64.9** (62.9 excl. summaries) | **0.18 s** | **84.8** | 0.833 |
 | This fork — INT4-g32 Pass 3, MTP=1 | 74.9 (74.5 excl. summaries) | 0.15 s | 105.0 | 0.908 |
-| tonyd2wild E32 (INT4), MTP=3 | 71.5 (72.5 excl. summaries) | 0.36 s | 90.8 | 0.875 |
-| tonyd2wild B (8-bit), MTP=3 | 52.0 (52.1 excl. summaries) | 0.38 s | 74.9 | 0.889 |
+| [tonyd2wild](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) E32 (INT4), MTP=3 | 71.5 (72.5 excl. summaries) | 0.36 s | 90.8 | 0.875 |
+| [tonyd2wild](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) B (8-bit), MTP=3 | 52.0 (52.1 excl. summaries) | 0.38 s | 74.9 | 0.889 |
 
 The three summary documents used by tonyd2wild's script are not published in their repository, so the "excl. summaries" columns drop those three prompts on both sides; the gap is the same (+4.8 tok/s INT4, +10.8 tok/s 8-bit).
+
+## Acknowledgements and prior work
+
+This fork builds on two community recipes for running NemoChonk-Nano on a single DGX Spark. We used them both as **inspiration** (several of their opt-in patches are adapted into our Pass 0 mix, with credit in the commit messages) and as **the reference points we compare against**. Thank you to both authors.
+
+### [tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (Tech2Wild)
+
+- **What we adapted** (Apache-2.0):
+  - [#5](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/5): the bit-exact Triton clamped ReLU² MoE activation, the fused MTP draft CUDA graph for SparseMQA, and honoring `VLLM_DISABLED_KERNELS` in kernel selection.
+  - [#6](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/6): the online MXFP8 trunk on Humming MXFP8 kernels.
+  - [#7](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/7): the hybrid INT4-g32 trunk with MSE clipping, keeping SparseMQA attention and the MoE latent projections in MXFP8. This is the basis of our fastest profile.
+- **Benchmark**: we ran **their** `bench_categories_mistral.py` (24 prompts, temperature 0, decode-only median) unchanged for the apples-to-apples comparison below.
+- **How we compare** (their script, MTP=3):
+
+| | c1 decode median tok/s | c1 TTFT median | c4 aggregate tok/s |
+| --- | ---: | ---: | ---: |
+| [tonyd2wild](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) E32 (INT4), published | 71.5 | 0.36 s | 90.8 |
+| **This fork — INT4-g32 Pass 3** | **77.8** | **0.17 s** | **91.3** |
+| [tonyd2wild](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) B (8-bit), published | 52.0 | 0.38 s | 74.9 |
+| **This fork — 8-bit Pass 3** | **64.9** | **0.18 s** | **84.8** |
+
+### [sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark)
+
+- **What we adapted** (their patches and scripts are Apache-2.0): the per-channel FP8 CUTLASS `lm_head` in [#6](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview/pull/6), which we use in our 8-bit profile instead of an MXFP8 head (in Pass 0 it was +1.54 tok/s c1 and +12.07 tok/s c8 over the MXFP8 head). Their recipe also showed that MTP depth 1 is the sweet spot on GB10, which our MTP sweep confirmed. Unlike their setup, we keep the official Mistral MXFP4 checkpoint and do not use their [NVFP4 repack](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4).
+- **How we compare**: sojufx reports decode tok/s after the first token (temp 0, 512 output tokens, MTP=1). Their default mixed NVFP4/FP8 trunk with FP8 head reaches **50.8 tok/s** for one user and **121.2 tok/s** aggregate for 4 users (code prompt); `TRUNK=fp8` reaches **45.8** / **116.2**. On our own suite (end-to-end, TTFT included, so not the same protocol), this fork reaches **62.57 tok/s** c1 and **180.04 tok/s** c8 with INT4-g32, and **48.72** / **163.93** with the 8-bit profile. We did not rerun their setup on our suite.
 
 ## Methodology
 
@@ -142,10 +167,10 @@ Point `vllm serve` at your local checkpoint directory if you downloaded the weig
 
 ## Credits and related work
 
-This work builds on and was benchmarked against community efforts to run NemoChonk-Nano on DGX Spark:
+The two recipes this fork was inspired by and compared against, [tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (Tech2Wild) and [sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark), are credited in detail in [Acknowledgements and prior work](#acknowledgements-and-prior-work).
 
-- [tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark) (Tech2Wild): hybrid INT4-g32 trunk, Triton MoE activation, fused MTP CUDA graph, and the `bench_categories_mistral.py` benchmark used above.
-- [sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark): `sm_121` patches and the FP8 `lm_head`.
+Other related community efforts to run NemoChonk-Nano on DGX Spark:
+
 - [benjaminpetit/nemochonk-gb10](https://github.com/benjaminpetit/nemochonk-gb10): early GB10 work on NemoChonk.
 - basecampbernie: MXFP4 + MTP=3 runs on a single DGX Spark.
 - dkpeall / ashxhart and the `davidkinnes/TensorFold` `feat/mistral5` branch: native NemoChonk-Nano support in TensorFold, benchmarked above.
