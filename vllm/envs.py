@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
     VLLM_ML5_KEEP_LATENT: bool = False
+    VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
     VLLM_MTP_LM_HEAD_PAD_M: int = 0
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
@@ -223,6 +224,8 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_ML5_FAST_MOE_ACT: bool = False
+    VLLM_ML5_FAST_GDP_DECODE: bool = False
+    VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
@@ -1406,6 +1409,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_KEEP_LATENT": lambda: (
         os.getenv("VLLM_ML5_KEEP_LATENT", "0").lower() in ("true", "1")
     ),
+    # On SM121, pipeline Humming MXFP8 linear tiles that spill registers
+    # (block_m 64 and 192) less deeply.
+    "VLLM_ML5_HUMMING_MXFP8_TILE_FIX": lambda: (
+        os.getenv("VLLM_ML5_HUMMING_MXFP8_TILE_FIX", "0").lower() in ("true", "1")
+    ),
     # Zero-pad smaller ML5 MTP lm_head batches to this many rows (0: off).
     "VLLM_MTP_LM_HEAD_PAD_M": lambda: int(os.getenv("VLLM_MTP_LM_HEAD_PAD_M", "0")),
     # Minimum tokens per forward for residual sequence parallelism in supported
@@ -1805,6 +1813,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # through a bit-exact Triton kernel instead of Humming's process_input.
     "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
         os.environ.get("VLLM_ML5_FAST_MOE_ACT", "0")
+    ),
+    # Fuse the three Householder updates per token in ML5's FLA decode fallback.
+    "VLLM_ML5_FAST_GDP_DECODE": lambda: (
+        os.getenv("VLLM_ML5_FAST_GDP_DECODE", "0").lower() in ("true", "1")
+    ),
+    # SM121 Humming MoE tuning preset for the ML5 routed experts: "1"/"stages"/
+    # "sm121_v1" deepens pipelines and avoids the spilling 128-row tile;
+    # "tile"/"sm121_v2" also narrows the decode down-projection tile.
+    "VLLM_ML5_HUMMING_MOE_TUNE": env_with_choices(
+        "VLLM_ML5_HUMMING_MOE_TUNE",
+        "",
+        ["", "0", "1", "stages", "sm121_v1", "tile", "sm121_v2"],
     ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
