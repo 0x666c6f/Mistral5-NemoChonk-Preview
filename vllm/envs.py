@@ -225,6 +225,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_ML5_FAST_MOE_ACT: bool = False
     VLLM_ML5_FAST_GDP_DECODE: bool = False
+    VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
     VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1817,6 +1818,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (
         os.getenv("VLLM_ML5_FAST_GDP_DECODE", "0").lower() in ("true", "1")
+    ),
+    # Fuse q/k L2 normalization and Householder expansion in ML5's FLA prefill.
+    "VLLM_ML5_GDP_PREFILL_PACK_QK": lambda: (
+        os.getenv("VLLM_ML5_GDP_PREFILL_PACK_QK", "0").lower() in ("true", "1")
     ),
     # SM121 Humming MoE tuning preset for the ML5 routed experts: "1"/"stages"/
     # "sm121_v1" deepens pipelines and avoids the spilling 128-row tile;

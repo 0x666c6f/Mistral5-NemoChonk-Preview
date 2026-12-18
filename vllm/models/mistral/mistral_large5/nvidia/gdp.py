@@ -64,6 +64,9 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
+from vllm.models.mistral.mistral_large5.nvidia.gdp_prefill_prep import (
+    pack_prefill_qk,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
@@ -135,22 +138,28 @@ def _expand_householder_updates(
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
+    packed_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Lay out each token's Householder updates as consecutive steps of the gated
     delta rule, in the kernels' [1, steps, heads, dim] layout.
 
     Only the first step applies the token's decay: the others get a zero
     log-decay, which is what the native model's -inf decay logits become after
-    softplus. Only the last step reads the state with q.
+    softplus. Only the last step reads the state with q. `packed_qk`, the q and
+    k already in this layout, replaces their expansion.
     """
     num_tokens, _, num_householder, _ = k.shape
-    expanded_q = q.new_zeros(num_tokens, num_householder, *q.shape[1:])
-    expanded_q[:, -1] = q
+    if packed_qk is None:
+        expanded_q = q.new_zeros(num_tokens, num_householder, *q.shape[1:])
+        expanded_q[:, -1] = q
+        packed_qk = (
+            expanded_q.flatten(0, 1).unsqueeze(0),
+            k.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+        )
     expanded_g = g.new_zeros(num_tokens, num_householder, g.shape[1])
     expanded_g[:, 0] = g
     return (
-        expanded_q.flatten(0, 1).unsqueeze(0),
-        k.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+        *packed_qk,
         v.transpose(1, 2).flatten(0, 1).unsqueeze(0),
         expanded_g.flatten(0, 1).unsqueeze(0),
         beta.transpose(1, 2).flatten(0, 1).unsqueeze(0),
@@ -215,7 +224,9 @@ def gated_delta_net_prefill(
     step_offsets, chunk_indices, chunk_offsets = _householder_chunk_metadata(
         cu_seqlens, num_householder, cu_seqlens_cpu
     )
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
+    # Already L2-normalized when packed.
+    packed_qk = pack_prefill_qk(q, k)
+    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta, packed_qk)
     output, final_state = chunk_gated_delta_rule(
         q=q,
         k=k,
@@ -227,7 +238,7 @@ def gated_delta_net_prefill(
         cu_seqlens=step_offsets,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
-        use_qk_l2norm_in_kernel=True,
+        use_qk_l2norm_in_kernel=packed_qk is None,
     )
     assert final_state is not None, "GDN kernel did not return its final state"
     return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
