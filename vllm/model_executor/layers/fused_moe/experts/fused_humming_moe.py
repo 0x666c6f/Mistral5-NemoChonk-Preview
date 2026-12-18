@@ -272,8 +272,9 @@ def _humming_fp8_weight_schema(
 
 
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
-    @staticmethod
+    @classmethod
     def prepare_mxfp4_weights(
+        cls,
         layer: torch.nn.Module,
         w13_weight: torch.Tensor,
         w2_weight: torch.Tensor,
@@ -288,6 +289,29 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             humming_moe_input_schema,
             stage_moe_weights_for_humming,
         )
+
+        if (
+            envs.VLLM_ML5_SPARSE_W2
+            and cls is HummingIndexedExperts
+            and current_platform.is_device_capability(121)
+            and not envs.VLLM_BATCH_INVARIANT
+            and layer.moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and layer.moe_config.experts_per_token == 10
+            and not layer.moe_config.moe_parallel_config.use_ep
+            and w2_bias is None
+            and w2_weight.shape == (512, 768, 2048)
+            and w2_weight_scale.shape == (512, 768, 128)
+            and activation_key is None
+            and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sparse_w2_triton import (
+                SparseW2,
+            )
+
+            # Preserve addresses across weight reloads for captured graphs.
+            if not hasattr(layer, "_ml5_sparse_w2"):
+                layer._ml5_sparse_w2 = SparseW2(w2_weight.device)
+            layer._ml5_sparse_w2.pack(w2_weight, w2_weight_scale)
 
         stage_moe_weights_for_humming(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
@@ -963,6 +987,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(HummingExpertsBase):
+    sparse_w2 = None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.sparse_w2 = getattr(layer, "_ml5_sparse_w2", None)
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -1146,15 +1175,25 @@ class HummingIndexedExperts(HummingExpertsBase):
             scatter_idx=scatter_idx,
         )
 
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
-            **moe_kwargs2,
-        )
+        if (
+            self.sparse_w2 is not None
+            and 0 < topk_ids.size(0) <= 16
+            and topk_ids.size(1) == 10
+            and topk_ids.is_contiguous()
+            and expert_map is None
+            and inputs.dtype == torch.bfloat16
+        ):
+            self.sparse_w2(inputs, topk_ids, buffers["down_output"])
+        else:
+            self.humming_forward(
+                "w2",
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
+                **moe_kwargs2,
+            )
 
         # expert_map masks any non-local id; num_valid_tokens bounds the
         # persistent kernel to the real token rows [0, num_recv) so the padding

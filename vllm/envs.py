@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_ML5_FAST_MOE_ACT: bool = False
+    VLLM_ML5_SPARSE_W2: bool = False
     VLLM_ML5_FAST_GDP_DECODE: bool = False
     VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
     VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT: bool = False
@@ -1827,6 +1828,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # through a bit-exact Triton kernel instead of Humming's process_input.
     "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
         os.environ.get("VLLM_ML5_FAST_MOE_ACT", "0")
+    ),
+    # Requantize routed MXFP4 down projections along N for sparse decode.
+    "VLLM_ML5_SPARSE_W2": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_ML5_SPARSE_W2", "0")
     ),
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (
