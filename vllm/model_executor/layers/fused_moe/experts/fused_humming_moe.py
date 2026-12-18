@@ -8,6 +8,7 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import regex as re
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -271,6 +272,41 @@ def _humming_fp8_weight_schema(
     return config
 
 
+def _ml5_emulate_3bit_layer(name: str) -> bool:
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$", name)
+    # ML5 numbers MTP layers starting at the target depth.
+    if not match or int(match[1]) >= 28:
+        return False
+    spec = envs.VLLM_ML5_MOE_3BIT_PROTECT_LAYERS.strip()
+    protected = set() if spec.lower() == "none" else set(map(int, spec.split(",")))
+    logger.info_once(
+        "ML5 3-bit emulation protects %d MXFP4 layers: %s",
+        len(protected),
+        spec,
+    )
+    return int(match[1]) not in protected
+
+
+def _emulate_3bit_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> None:
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+
+    for packed, scales in zip(weight.split(4), scale.split(4)):
+        # Factor out the original power of two to avoid FP32 overflow.
+        values = dequantize_mxfp4_e8m0(
+            packed, torch.full_like(scales, 127), torch.float32
+        ).view(*scales.shape, 32)
+        peak = values.abs().amax(dim=-1)
+        shift = (peak / 3).log2().ceil().masked_fill_(peak == 0, 0)
+        exponent = (scales + shift).clamp_(0, 254)
+        values.div_((exponent - scales).exp2().unsqueeze(-1)).round_().clamp_(-3, 3)
+        # E2M1 magnitude codes for 0, 1, 2, 3 are 0, 2, 4, 5.
+        codes = values.abs().mul_(2).clamp_max_(5).byte() | ((values < 0).byte() << 3)
+        packed.copy_((codes[..., ::2] | (codes[..., 1::2] << 4)).view_as(packed))
+        scales.copy_(exponent)
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     @staticmethod
     def prepare_mxfp4_weights(
@@ -288,6 +324,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             humming_moe_input_schema,
             stage_moe_weights_for_humming,
         )
+
+        if envs.VLLM_ML5_MOE_3BIT_MODE == "emulate" and _ml5_emulate_3bit_layer(
+            layer.layer_name
+        ):
+            _emulate_3bit_mxfp4(w13_weight, w13_weight_scale)
+            _emulate_3bit_mxfp4(w2_weight, w2_weight_scale)
+            logger.info("Emulated ML5 3-bit routed experts in %s", layer.layer_name)
 
         stage_moe_weights_for_humming(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
