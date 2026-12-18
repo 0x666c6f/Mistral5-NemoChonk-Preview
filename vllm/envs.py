@@ -229,6 +229,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_ML5_FAST_MOE_ACT: bool = False
     VLLM_ML5_FAST_GDP_DECODE: bool = False
+    VLLM_ML5_GDP_DECODE_FUSE_GATES: bool = False
     VLLM_ML5_GDP_PREFILL_PACK_QK: bool = False
     VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT: bool = False
     VLLM_ML5_GDP_PREFILL_FUSE: bool = False
@@ -1839,6 +1840,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (
         os.getenv("VLLM_ML5_FAST_GDP_DECODE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ML5_GDP_DECODE_FUSE_GATES": lambda: (
+        os.getenv("VLLM_ML5_GDP_DECODE_FUSE_GATES", "0").lower() in ("true", "1")
     ),
     # Fuse q/k L2 normalization and Householder expansion in ML5's FLA prefill.
     "VLLM_ML5_GDP_PREFILL_PACK_QK": lambda: (
