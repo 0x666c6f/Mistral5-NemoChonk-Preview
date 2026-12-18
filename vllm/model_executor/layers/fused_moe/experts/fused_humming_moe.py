@@ -8,6 +8,7 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import regex as re
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -195,10 +196,13 @@ def _is_ml5_sm121_moe(
         and not envs.VLLM_BATCH_INVARIANT
         and not moe_config.moe_parallel_config.use_ep
         and (moe_config.num_experts, moe_config.experts_per_token) == (512, 10)
-        and (w13.shape_n, w13.shape_k, w2.shape_n, w2.shape_k) == (4096, 768, 768, 4096)
+        and (w13.shape_n, w13.shape_k, w2.shape_n, w2.shape_k)
+        in ((4096, 768, 768, 4096), (8192, 768, 768, 4096))
         and all(
-            (c.a_dtype, c.b_dtype, c.weight_scale_group_size, c.num_experts)
-            == (_hm.dtypes.bfloat16, _hm.dtypes.float4e2m1, 32, 512)
+            (c.a_dtype, c.weight_scale_group_size, c.num_experts)
+            == (_hm.dtypes.bfloat16, 32, 512)
+            and c.b_dtype
+            in (_hm.dtypes.float4e2m1, _hm.dtypes.float3e0m2, _hm.dtypes.uint3)
             for c in (w13, w2)
         )
     )
@@ -207,7 +211,7 @@ def _is_ml5_sm121_moe(
 def _ml5_sm121_tune(
     configs: list, layer_config: "HummingLayerConfig", level: int
 ) -> list:
-    """Retune Humming's SM121 indexed W4A16 MoE intervals for GB10.
+    """Retune Humming's SM121 indexed low-bit MoE intervals for GB10.
 
     Level 1 deepens each pipeline to the stages Humming's own resource fit
     allows at the stock CTA residency and replaces >64-row tiles (128x256x64
@@ -215,6 +219,17 @@ def _ml5_sm121_tune(
     uses 64x128 tiles for the <=16-row down projection, doubling its N tiles.
     """
     heuristics = _hm.get_heuristics_class()
+    if layer_config.b_dtype.num_bits == 3:
+        # Seed the schedule with SM120's four-bit-only Stream-K heuristics.
+        configs = _hm.get_heuristics_config(
+            layer_config=replace(
+                layer_config,
+                b_dtype=_hm.dtypes.float4e2m1,
+                bs_dtype=_hm.dtypes.float8e8m0,
+            ),
+            use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+            gemm_type=_hm.GemmType.INDEXED,
+        )
     tuned: list = []
     for lower, upper, config in copy.deepcopy(configs):
         block_m, block_n, block_k = config["block_shape"]
@@ -271,6 +286,41 @@ def _humming_fp8_weight_schema(
     return config
 
 
+def _ml5_3bit_layer(name: str) -> bool:
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$", name)
+    # ML5 numbers MTP layers starting at the target depth.
+    if not match or int(match[1]) >= 28:
+        return False
+    spec = envs.VLLM_ML5_MOE_3BIT_PROTECT_LAYERS.strip()
+    protected = set() if spec.lower() == "none" else set(map(int, spec.split(",")))
+    logger.info_once(
+        "ML5 3-bit mode protects %d MXFP4 layers: %s",
+        len(protected),
+        spec,
+    )
+    return int(match[1]) not in protected
+
+
+def _emulate_3bit_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> None:
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+
+    for packed, scales in zip(weight.split(4), scale.split(4)):
+        # Factor out the original power of two to avoid FP32 overflow.
+        values = dequantize_mxfp4_e8m0(
+            packed, torch.full_like(scales, 127), torch.float32
+        ).view(*scales.shape, 32)
+        peak = values.abs().amax(dim=-1)
+        shift = (peak / 3).log2().ceil().masked_fill_(peak == 0, 0)
+        exponent = (scales + shift).clamp_(0, 254)
+        values.div_((exponent - scales).exp2().unsqueeze(-1)).round_().clamp_(-3, 3)
+        # E2M1 magnitude codes for 0, 1, 2, 3 are 0, 2, 4, 5.
+        codes = values.abs().mul_(2).clamp_max_(5).byte() | ((values < 0).byte() << 3)
+        packed.copy_((codes[..., ::2] | (codes[..., 1::2] << 4)).view_as(packed))
+        scales.copy_(exponent)
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     @staticmethod
     def prepare_mxfp4_weights(
@@ -289,12 +339,30 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             stage_moe_weights_for_humming,
         )
 
+        mode = envs.VLLM_ML5_MOE_3BIT_MODE
+        target = None
+        if mode != "off" and _ml5_3bit_layer(layer.layer_name):
+            if mode == "emulate":
+                _emulate_3bit_mxfp4(w13_weight, w13_weight_scale)
+                _emulate_3bit_mxfp4(w2_weight, w2_weight_scale)
+            else:
+                target = _hm.HummingWeightSchema(
+                    b_dtype=_hm.dtypes.float3e0m2
+                    if mode == "fp3"
+                    else _hm.dtypes.uint3,
+                    bs_dtype=_hm.dtypes.float8e5m3,
+                    weight_scale_group_size=32,
+                    hadamard_block_size=envs.VLLM_ML5_MOE_3BIT_HADAMARD,
+                )
+            logger.info("ML5 3-bit mode %s in %s", mode, layer.layer_name)
+
         stage_moe_weights_for_humming(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
         )
         convert_to_humming_moe_kernel_format(
             layer,
             quant_config={"quant_method": "mxfp4"},
+            force_weight_schema=target,
             input_schema=humming_moe_input_schema(activation_key),
             allow_input_schema_fallback=False,
         )
@@ -397,6 +465,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             gemm_type=self.humming_gemm_type(),
         )
         level = _ML5_MOE_TUNE_LEVELS.get(envs.VLLM_ML5_HUMMING_MOE_TUNE, 0)
+        if (
+            not envs.VLLM_ML5_HUMMING_MOE_TUNE
+            and self.humming_configs["w13"].b_dtype.num_bits == 3
+        ):
+            level = 2
         if (
             level
             and self.humming_gemm_type() == _hm.GemmType.INDEXED
