@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+import json
+
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.quantization.utils.humming import (
     apply_humming_linear,
     convert_linear_layer_to_humming_standard,
@@ -20,6 +24,24 @@ from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+
+# Shallower pipelines for the SM121 tiles that spill registers, by block_m.
+_SM121_SPILL_FIXES = {
+    64: {"producer_stage_unroll": 1, "consumer_stage_unroll": 1},
+    192: {"num_stages": 2, "producer_stage_unroll": 1, "consumer_stage_unroll": 1},
+}
+
+
+def _sm121_tuning_config(layer_config, compute_config: str, device) -> str:
+    """Humming's default tuning intervals with `_SM121_SPILL_FIXES` applied."""
+    from vllm.utils.humming import get_heuristics_config
+
+    intervals = copy.deepcopy(
+        get_heuristics_config(layer_config, **json.loads(compute_config), device=device)
+    )
+    for _, _, config in intervals:
+        config.update(_SM121_SPILL_FIXES.get(config["block_shape"][0], {}))
+    return json.dumps(intervals)
 
 
 class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
@@ -74,6 +96,12 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
+        self.tuning_config = None
+        fix_tiles = envs.VLLM_ML5_HUMMING_MXFP8_TILE_FIX
+        if fix_tiles and current_platform.is_device_capability(121):
+            self.tuning_config = _sm121_tuning_config(
+                self.layer_config, self.compute_config, layer.weight.device
+            )
 
     def apply_weights(
         self,
@@ -88,4 +116,5 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
             layer_config=self.layer_config,
             compute_config=self.compute_config,
             locks=self.locks,
+            tuning_config=self.tuning_config,
         )

@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
     VLLM_ML5_KEEP_LATENT: bool = False
+    VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
     VLLM_MTP_LM_HEAD_PAD_M: int = 0
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
@@ -1405,6 +1406,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_ML5_ONLINE_INT4, keep the routed latent projections in MXFP8.
     "VLLM_ML5_KEEP_LATENT": lambda: (
         os.getenv("VLLM_ML5_KEEP_LATENT", "0").lower() in ("true", "1")
+    ),
+    # On SM121, pipeline Humming MXFP8 linear tiles that spill registers
+    # (block_m 64 and 192) less deeply.
+    "VLLM_ML5_HUMMING_MXFP8_TILE_FIX": lambda: (
+        os.getenv("VLLM_ML5_HUMMING_MXFP8_TILE_FIX", "0").lower() in ("true", "1")
     ),
     # Zero-pad smaller ML5 MTP lm_head batches to this many rows (0: off).
     "VLLM_MTP_LM_HEAD_PAD_M": lambda: int(os.getenv("VLLM_MTP_LM_HEAD_PAD_M", "0")),
