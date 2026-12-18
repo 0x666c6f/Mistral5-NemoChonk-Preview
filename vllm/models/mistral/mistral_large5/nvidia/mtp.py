@@ -15,6 +15,7 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -51,7 +52,32 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
 )
 from vllm.platforms import current_platform
 
+logger = init_logger(__name__)
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
+
+
+def _overlay_mtp_weights(
+    weights: Iterable[tuple[str, torch.Tensor]], path: str
+) -> Iterable[tuple[str, torch.Tensor]]:
+    from safetensors import safe_open
+
+    count = 0
+    with safe_open(path, framework="pt", device="cpu") as overlay:
+        keys = set(overlay.keys())
+        for name, tensor in weights:
+            if name.startswith("mtp_") and name in keys:
+                replacement = overlay.get_tensor(name)
+                if (
+                    replacement.shape != tensor.shape
+                    or replacement.dtype != tensor.dtype
+                ):
+                    raise ValueError(
+                        f"Incompatible MTP overlay tensor {name} in {path}"
+                    )
+                tensor = replacement
+                count += 1
+            yield name, tensor
+    logger.info("Overrode %d ML5 MTP tensors from %s", count, path)
 
 
 def map_ml5_mtp_weight_name(
@@ -472,6 +498,8 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                     raise ValueError("ML5 MTP INT4 head requires BF16 output.weight")
                 yield name, tensor
 
+        if path := envs.VLLM_ML5_MTP_DISTILL_CKPT:
+            mtp_weights = _overlay_mtp_weights(mtp_weights, path)
         prepared = prepare_ml5_weights(
             self, self.packed_modules_mapping, mtp_weights, map_name
         )
