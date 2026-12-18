@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Train Nano's one-layer MTP from --model DIR and --data DIR, without vLLM."""
+
+import argparse
+import json
+import math
+import random
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+from torch import nn
+from torch.utils.checkpoint import checkpoint
+
+LAYER = "mtp_layers.0."
+
+
+def load_weights(model, device):
+    tensors = {}
+    for shard in model.glob("consolidated*.safetensors"):
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            names = f.keys()
+            for name in names:
+                if name in ("tok_embeddings.weight", "output.weight") or (
+                    name.startswith("mtp_") and not name.endswith(".qscale_weight")
+                ):
+                    tensors[name] = f.get_tensor(name).to(device)
+    return tensors
+
+
+def unpack(weight, scale):
+    values = weight.new_tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float)
+    lut = torch.cat((values, -values))
+    codes = torch.stack((weight & 15, weight >> 4), -1)
+    blocks = lut[codes.int()].view(*scale.shape, 32)
+    return (
+        (blocks * torch.exp2(scale.float() - 127).unsqueeze(-1)).flatten(1).bfloat16()
+    )
+
+
+class MistralLarge5MTPTrainable(nn.Module):
+    def __init__(self, model, device):
+        super().__init__()
+        cfg = json.loads((model / "params.json").read_text())
+        self.moe = cfg["moe"]
+        self.eps = cfg["norm_eps"]
+        self.limit = cfg["squared_relu_tanh_clamp_scale"]
+        self.max_len = cfg["mtp"]["dsa"]["topk"]
+        if cfg["mtp"]["n_layers"] != 1 or cfg["n_kv_heads"] != 1:
+            raise ValueError("Expected Nano single-layer MQA")
+        self.w = load_weights(model, device)
+        self.trainable = {}
+        for name, tensor in self.w.items():
+            if name.startswith("mtp_") and not any(
+                s in name for s in (".experts.", ".indexer.", ".router_biases")
+            ):
+                self.trainable[name] = nn.Parameter(tensor.float())
+        self.params = nn.ParameterList(self.trainable.values())
+
+    def export(self, path):
+        save_file(
+            {
+                k: p.detach().to(self.w[k].dtype).cpu()
+                for k, p in self.trainable.items()
+            },
+            path,
+        )
+
+    def norm(self, x, name):
+        return F.rms_norm(
+            x.float(), (x.size(-1),), self.trainable[name + ".weight"], self.eps
+        ).to(x.dtype)
+
+    def linear(self, x, name):
+        return F.linear(x, self.trainable[name + ".weight"].to(x.dtype))
+
+    def attention(self, x):
+        # Every causal key is selected up to index_topk (Nano uses no RoPE).
+        if len(x) > self.max_len:
+            raise ValueError("Sequence exceeds MTP index_topk")
+        prefix = LAYER + "attention."
+        q, k, v = [self.linear(x, prefix + n) for n in ("wq", "wk", "wv")]
+        q = q.view(len(x), -1, k.size(-1)).transpose(0, 1)
+        out = F.scaled_dot_product_attention(q, k[None], v[None], is_causal=True)
+        return self.linear(out.transpose(0, 1).flatten(1), prefix + "wo")
+
+    def activate(self, x):
+        return (
+            (self.limit * (x.float() / self.limit).tanh()).relu().square().to(x.dtype)
+        )
+
+    def expert_weight(self, idx, name):
+        # Cache only selected experts, never expand weights per routed token.
+        key = f"{LAYER}experts.{idx}.{name}.weight"
+        if self.w[key].dtype == torch.uint8:
+            self.w[key] = unpack(self.w[key], self.w.pop(key + "_scale"))
+        return self.w[key]
+
+    def routed(self, x):
+        logits = self.linear(x.float(), LAYER + "gate")
+        scores = logits.sigmoid()
+        keys = logits if self.moe["router_bias_space"] == "logit" else scores
+        k = self.moe["num_experts_per_tok"]
+        ids = (keys + self.w[LAYER + "router_biases"]).topk(k).indices
+        weights = (
+            F.normalize(scores.gather(1, ids), p=1, dim=1) * self.moe["routed_scale"]
+        )
+        latent = self.linear(x, LAYER + "routed_expert_down_proj")
+        order = ids.flatten().argsort()
+        counts = ids.flatten().bincount(minlength=logits.size(1)).tolist()
+        groups = latent[order // k].split(counts)
+        outputs = []
+        for i, group in enumerate(groups):
+            if len(group):
+                h = F.linear(group, self.expert_weight(i, "w1"))
+                outputs.append(F.linear(self.activate(h), self.expert_weight(i, "w2")))
+        out = torch.cat(outputs)[order.argsort()].view(len(x), k, -1)
+        mixed = (out * weights.unsqueeze(-1)).sum(1).to(x.dtype)
+        return self.linear(
+            self.norm(mixed, LAYER + "routed_expert_norm"),
+            LAYER + "routed_expert_up_proj",
+        )
+
+    def forward(self, data):
+        e = F.embedding(data["input_ids"][1:], self.w["tok_embeddings.weight"])
+        h = data["h_target"][:-1]
+        x = self.linear(
+            torch.cat((self.norm(e, "mtp_norm_e"), self.norm(h, "mtp_norm_h")), dim=-1),
+            "mtp_linear",
+        )
+        residual = x + self.attention(self.norm(x, LAYER + "attention_norm"))
+        shared = self.linear(
+            self.norm(residual, LAYER + "ffn_norm"), LAYER + "shared_experts.w1"
+        )
+        shared = self.linear(self.activate(shared), LAYER + "shared_experts.w2")
+        routed = self.routed(self.norm(x, LAYER + "shortcut_moe_pre_norm"))
+        return self.norm(residual + (shared + routed), "mtp_norm")
+
+    def loss(self, h, ids, teacher):
+        logits = F.linear(h, self.w["output.weight"]).float()
+        logp = logits.log_softmax(-1)
+        sparse = logp.gather(1, ids.long())
+        kl = F.kl_div(sparse, teacher.float().softmax(-1), reduction="sum")
+        return 0.7 * kl - 0.3 * sparse[:, 0].sum()
+
+
+@torch.no_grad()
+def sanity(model, data):
+    h = model(data)
+    greedy = torch.cat(
+        [F.linear(chunk, model.w["output.weight"]).argmax(-1) for chunk in h.split(128)]
+    )
+    agreement = (greedy == data["draft_ids"][:-1]).float().mean().item()
+    print(f"Step 0 vLLM draft agreement {agreement:.2%}")
+    if not agreement > 0.99:
+        raise ValueError("Step 0 draft agreement must exceed 99%")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--data", type=Path, default=Path("/tmp/mtp_distill_data"))
+    parser.add_argument(
+        "--output", type=Path, default=Path("mtp_distilled.safetensors")
+    )
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    args = parser.parse_args()
+    files = sorted(args.data.glob("*.safetensors"))
+    if not files or min(args.epochs, args.batch_size) < 1:
+        parser.error("Need captured sequences and positive epochs and batch size")
+    model = MistralLarge5MTPTrainable(args.model, args.device)
+    sanity(model, load_file(files[0], device=args.device))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    steps = math.ceil(len(files) / args.batch_size) * args.epochs
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps)
+    rng = random.Random(42)
+    for _ in range(args.epochs):
+        rng.shuffle(files)
+        for start in range(0, len(files), args.batch_size):
+            batch = [
+                load_file(f, device=args.device)
+                for f in files[start : start + args.batch_size]
+            ]
+            tokens = sum(len(d["input_ids"]) - 1 for d in batch)
+            optimizer.zero_grad(set_to_none=True)
+            total = 0
+            for data in batch:
+                h = model(data)
+                # Teacher row P+1 predicts P+2. Keep the full-vocabulary CE normalizer.
+                loss = (
+                    sum(
+                        checkpoint(model.loss, *chunk, use_reentrant=False)
+                        for chunk in zip(
+                            h.split(128),
+                            data["teacher_ids"][1:].split(128),
+                            data["teacher_logits"][1:].split(128),
+                        )
+                    )
+                    / tokens
+                )
+                loss.backward()
+                total += loss.detach()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+            schedule.step()
+            print(f"Step {schedule.last_epoch}/{steps} loss {total.item():.5f}")
+    model.export(args.output)
+
+
+if __name__ == "__main__":
+    main()

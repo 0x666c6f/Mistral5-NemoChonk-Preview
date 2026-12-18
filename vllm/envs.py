@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_ML5_FP8_LM_HEAD: bool = False
     VLLM_ML5_ONLINE_INT4: bool = False
     VLLM_ML5_INT4_LM_HEAD: bool = False
+    VLLM_ML5_MTP_DISTILL_CKPT: str = ""
     VLLM_ML5_MTP_INT4_HEAD: bool = False
     VLLM_ML5_MTP_HEAD_SHORTLIST: str = ""
     VLLM_ML5_MTP_SLICE_ROWS: Literal["0", "1"] = "0"
@@ -1417,6 +1418,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_MTP_SLICE_ROWS": env_with_choices(
         "VLLM_ML5_MTP_SLICE_ROWS", "0", ["0", "1"]
     ),
+    "VLLM_ML5_MTP_DISTILL_CKPT": lambda: os.getenv("VLLM_ML5_MTP_DISTILL_CKPT", ""),
     # Quantize a private ML5 MTP head from the BF16 checkpoint (TP=1, PP=1).
     "VLLM_ML5_MTP_INT4_HEAD": lambda: (
         os.getenv("VLLM_ML5_MTP_INT4_HEAD", "0").lower() in ("true", "1")

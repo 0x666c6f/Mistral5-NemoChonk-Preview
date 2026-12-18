@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Offline Spark P3 capture. Run with the Spark kernel environment and --smoke.
+
+For larger runs supply --prompts, --gsm8k-test and --nc-opt-bench as UTF-8
+files of one prompt per line (JSON strings also accepted for multiline text).
+Use the complete evaluation prompt lists, including any held-out variants.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+from safetensors.torch import save_file
+
+
+def smoke_prompts():
+    for topic in (
+        "a tidal clock",
+        "an alpine tram",
+        "a seed vault",
+        "a solar kiln",
+        "a ferry terminal",
+        "a lunar greenhouse",
+        "a coral nursery",
+        "a wind tunnel",
+    ):
+        for task in (
+            "Derive a break-even formula with a numerical example for",
+            "Write Python to simulate sensor outages and test it for",
+            "Design a Rust event enum and parser with examples for",
+            "Rédige en français une courte visite guidée du site suivant —",
+            "Write a dialogue explaining the engineering behind",
+            "Return JSON with four detailed maintenance tickets for",
+            "Reason through three conflicting observations about",
+            "Propose a controlled experiment to improve efficiency at",
+        ):
+            yield f"{task} {topic}."
+
+
+def read_prompts(path):
+    for line in path.read_text().splitlines():
+        if line := line.strip():
+            yield json.loads(line) if line.startswith('"') else line
+
+
+def prompts(args):
+    if args.smoke:
+        return list(smoke_prompts())
+    if not (args.prompts and args.gsm8k_test and args.nc_opt_bench):
+        raise ValueError("Provide training and both evaluation lists or use --smoke")
+
+    def normalize(text):
+        return " ".join(text.casefold().split())
+
+    excluded = {
+        normalize(p)
+        for f in (args.gsm8k_test, args.nc_opt_bench)
+        for p in read_prompts(f)
+    }
+    train = list(dict.fromkeys(read_prompts(args.prompts)))
+    if any(normalize(p) in excluded for p in train):
+        raise ValueError("Evaluation prompt in training set")
+    return train
+
+
+@torch.inference_mode()
+def capture(llm, ids):
+    from vllm import SamplingParams
+    from vllm.models.mistral.mistral_large5.nvidia.model import MistralLarge5Model
+    from vllm.models.mistral.mistral_large5.nvidia.mtp import MistralLarge5MTPModel
+
+    states = {}
+
+    def record(cls):
+        forward = cls.forward
+
+        def wrapped(*args, **kwargs):
+            output = forward(*args, **kwargs)
+            if cls not in states and len(output) >= len(ids):
+                states[cls] = output[: len(ids)].clone()
+            return output
+
+        return patch.object(cls, "forward", wrapped)
+
+    # Single unchunked prefill. MTP shifts the input IDs by one internally.
+    with record(MistralLarge5Model), record(MistralLarge5MTPModel):
+        llm.generate(
+            [{"prompt_token_ids": ids}],
+            SamplingParams(temperature=0, max_tokens=2),
+            use_tqdm=False,
+        )
+    h = states[MistralLarge5Model].bfloat16()
+    draft = states[MistralLarge5MTPModel].bfloat16()
+
+    def project(model):
+        values, indices, greedy = [], [], []
+        for chunk in h.split(128):
+            v, i = model.compute_logits(chunk).topk(32)
+            values.append(v.bfloat16())
+            indices.append(i.int())
+        for chunk in draft.split(128):
+            greedy.append(model.compute_logits(chunk).argmax(-1).int())
+        return torch.cat(values), torch.cat(indices), torch.cat(greedy)
+
+    ((logits, top_ids, draft_ids),) = llm.apply_model(project)
+    return dict(
+        input_ids=torch.tensor(ids, dtype=torch.int32),
+        h_target=h.cpu(),
+        teacher_logits=logits.cpu(),
+        teacher_ids=top_ids.cpu(),
+        draft_ids=draft_ids.cpu(),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=Path("/tmp/mtp_distill_data"))
+    parser.add_argument("--smoke", action="store_true")
+    for flag in ("--prompts", "--gsm8k-test", "--nc-opt-bench"):
+        parser.add_argument(flag, type=Path)
+    parser.add_argument("--max-tokens", type=int, default=224)
+    args = parser.parse_args()
+    texts = prompts(args)
+    args.out.mkdir(parents=True, exist_ok=True)
+    if list(args.out.glob("*.safetensors")):
+        raise ValueError("Use an empty output directory")
+    os.environ.update(
+        VLLM_ENABLE_V1_MULTIPROCESSING="0",
+        VLLM_ML5_ONLINE_INT4="1",
+        VLLM_ML5_INT4_LM_HEAD="1",
+        VLLM_ML5_INT4_GROUP_SIZE="32",
+        VLLM_ML5_INT4_MSE_CLIP="1",
+        VLLM_ML5_KEEP_ATTN="1",
+        VLLM_ML5_KEEP_LATENT="1",
+        VLLM_ML5_MTP_DISTILL_CKPT="",
+    )
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(
+        model=str(args.model),
+        tokenizer_mode="mistral",
+        config_format="mistral",
+        load_format="mistral",
+        max_model_len=4096,
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        kv_cache_memory_bytes=4 * 1024**3,
+        mm_encoder_attn_backend="TORCH_SDPA",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+    outputs = llm.chat(
+        [[{"role": "user", "content": p}] for p in texts],
+        SamplingParams(temperature=0, max_tokens=args.max_tokens),
+    )
+    total = 0
+    for i, out in enumerate(outputs):
+        ids = list(out.prompt_token_ids) + list(out.outputs[0].token_ids)
+        if len(ids) > 2048:
+            raise ValueError("Shorten prompts or continuations to fit MTP index_topk")
+        save_file(capture(llm, ids), args.out / f"{i:06}.safetensors")
+        total += len(ids)
+    print(f"Captured {total} tokens from {len(outputs)} sequences")
+
+
+if __name__ == "__main__":
+    main()
