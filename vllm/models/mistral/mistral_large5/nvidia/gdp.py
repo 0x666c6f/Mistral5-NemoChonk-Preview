@@ -1385,9 +1385,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     else slice(metadata.num_spec_decode_tokens)
                 )
                 assert spec_rows is not None, "A mixed batch needs its token indices"
-                core_output[spec_rows] = self._forward_spec(
-                    metadata, mixed_qkv[spec_rows], decay[spec_rows], beta[spec_rows]
+                spec_output = (
+                    core_output[spec_rows]
+                    if not has_non_spec and envs.VLLM_ML5_GDP_DECODE_FUSE_GATES
+                    else None
                 )
+                result = self._forward_spec(
+                    metadata,
+                    mixed_qkv[spec_rows],
+                    decay[spec_rows],
+                    beta[spec_rows],
+                    output=spec_output,
+                )
+                if spec_output is None:
+                    core_output[spec_rows] = result
                 if has_non_spec:
                     rows = metadata.non_spec_token_indx
                     assert rows is not None, "A mixed batch needs its token indices"
@@ -1422,6 +1433,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         mixed_qkv: torch.Tensor,
         decay: torch.Tensor,
         beta: torch.Tensor,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Verify the speculative windows: each starts from the state after the
         previous step's last accepted token and stores its state after every
@@ -1453,9 +1465,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             max_query_len=state_indices.shape[1],
             validate_data=False,
         )
-        output = mixed_qkv.new_empty(
-            mixed_qkv.shape[0], self.local_v_heads, self.head_v_dim
-        )
+        if output is None:
+            output = mixed_qkv.new_empty(
+                mixed_qkv.shape[0], self.local_v_heads, self.head_v_dim
+            )
         self._decode(
             mixed_qkv,
             decay,
@@ -1510,24 +1523,30 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 window_slots,
             )
             return
-        g, beta = self._gates(decay, beta_logits)
-        if (
-            envs.VLLM_ML5_FAST_GDP_DECODE
-            and current_platform.is_cuda()
-            and try_gdp_decode_triton(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                ssm_state,
-                state_indices,
-                query_start_loc,
-                num_accepted_tokens,
-                output,
-            )
+        fast_decode = envs.VLLM_ML5_FAST_GDP_DECODE and current_platform.is_cuda()
+        fuse = fast_decode and envs.VLLM_ML5_GDP_DECODE_FUSE_GATES
+        if fuse:
+            g, beta = decay, beta_logits
+        else:
+            g, beta = self._gates(decay, beta_logits)
+        if fast_decode and try_gdp_decode_triton(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+            output,
+            a_log=self.A_log if fuse else None,
+            dt_bias=self.dt_bias if fuse else None,
+            decay_lower_bound=self.decay_lower_bound if fuse else None,
         ):
             return
+        if fuse:
+            g, beta = self._gates(decay, beta_logits)
         output.copy_(
             gated_delta_net_decode(
                 q,
