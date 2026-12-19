@@ -156,9 +156,9 @@ __global__ __launch_bounds__(Warps * 32) void screen16(
 extern "C" int launch_screen(const half* hidden, const unsigned* codes, const half2* scales,
                              float* logits, int rows, cudaStream_t stream) {
     if (rows <= 8) {
-        screen<8, 512><<<2048, 256, 0, stream>>>(hidden, codes, scales, logits, rows);
+        screen<4, 512><<<4096, 128, 0, stream>>>(hidden, codes, scales, logits, rows);
     } else if (rows <= 16) {
-        screen16<8, 512><<<2048, 256, 0, stream>>>(hidden, codes, scales, logits, rows);
+        screen16<4, 512><<<4096, 128, 0, stream>>>(hidden, codes, scales, logits, rows);
     } else {
         return cudaErrorInvalidValue;
     }
