@@ -12,7 +12,10 @@ from transformers import PreTrainedConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -343,6 +346,18 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
         return ClampedReLU2UnquantizedFusedMoEMethod(moe_config)
 
 
+_MOE_AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_moe_aux_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    s = _MOE_AUX_STREAMS.get(idx)
+    if s is None:
+        s = torch.cuda.Stream(device=device)
+        _MOE_AUX_STREAMS[idx] = s
+    return s
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -507,6 +522,27 @@ class MistralLatentMoE(nn.Module):
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            envs.VLLM_ML5_MOE_DUAL_STREAM
+            and gather_routed is None
+            and scatter is None
+            and get_tensor_model_parallel_world_size() == 1
+        ):
+            aux = _get_moe_aux_stream(router_input.device)
+            main_stream = torch.cuda.current_stream(router_input.device)
+            aux.wait_stream(main_stream)
+            with torch.cuda.stream(aux):
+                shared_output = self.shared_experts(ffn_input)
+            router_logits, _ = self.gate(router_input)
+            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            routed_output = self.experts(routed_input, router_logits)
+            routed_output = self.routed_expert_norm(routed_output)
+            routed_output, _ = self.routed_expert_up_proj(routed_output)
+            main_stream.wait_stream(aux)
+            if not torch.cuda.is_current_stream_capturing():
+                shared_output.record_stream(main_stream)
+            return routed_output, shared_output
+
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
