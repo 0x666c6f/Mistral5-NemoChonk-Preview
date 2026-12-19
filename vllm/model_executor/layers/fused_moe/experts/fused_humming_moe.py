@@ -1251,9 +1251,9 @@ class HummingIndexedExperts(HummingExpertsBase):
             # Sparse columns use the original MXFP4 basis, before Hadamard.
             limit = self.activation_config.activation_clamped_relu2_limit
             assert limit is not None
-            inputs = buffers["quanted_down_input"]
-            _clamped_relu2_bf16(buffers["gate_up_output"], inputs, limit)
-            self.sparse_w2(inputs, topk_ids, buffers["down_output"])
+            self.sparse_w2.fused_clamped_relu2_call(
+                buffers["gate_up_output"], limit, topk_ids, buffers["down_output"]
+            )
         else:
             inputs, input_scale, input_scale_2 = self.process_input(
                 "w2",
