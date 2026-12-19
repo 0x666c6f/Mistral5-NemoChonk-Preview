@@ -213,6 +213,63 @@ Measured in a single session on Spark B (2 consecutive `nc_opt_bench.py` runs pe
 
 `combo-q2-union` passes the acceptance rule at both c1 and c8 (clearing the 5.91 tok/s c8 reference spread by 0.19 tok/s) with GSM8K 293/300 and Needle 35K PASS. `combo-q2-first65536` does not clear the 2% threshold at either concurrency.
 
+### Rejected prefill and drafter leads (2026-12-19)
+
+All three leads below were benchmarked apples-to-apples against our **\`59b77cc\` production combo** (INT4-g32 hybrid + \`fp3\` Hadamard 3-bit experts + adaptive top-k + L2–L8 + \`shortlist_union_40704\` + Q2 \`single\`, 16 GiB KV, MTP=1, \`--max-num-seqs 16\`, \`--max-num-batched-tokens 8192\`, \`--max-model-len 262144\`), **not against stock**. All three are **rejected**; production stays on \`59b77cc\`. Branches remain local and are not pushed.
+
+#### 8K prefill CUDA profile (\`59b77cc\`, Spark B)
+
+Separate eager 8,192-token request with MTP through sampling. Summed CUDA kernel time: **2,144.35 ms** (copies, idle time and CPU work excluded; overlap counted per kernel).
+
+| Component | ms | % of 8K prefill |
+| --- | ---: | ---: |
+| **MoE** (total) | **971.55** | **45.31%** |
+| MoE / expert GEMM | 395.14 | 18.43% |
+| MoE / input prep (\`process_input_kernel\`) | **267.33** | **12.47%** |
+| MoE / other GEMM | 148.52 | 6.93% |
+| MoE / activation | 139.27 | 6.49% |
+| MoE / routing + reduction | 19.20 | 0.90% |
+| **GDP** (total) | **779.72** | **36.36%** |
+| GDP / FLA | 342.94 | 15.99% |
+| GDP / projection | 328.43 | 15.32% |
+| GDP / conv + pack | 85.03 | 3.97% |
+| GDP / norm + gate (\`RMSNormGated\`) | 12.16 | 0.57% |
+| **Attention** (incl. 12.29 ms outside module) | **180.68** | **8.43%** |
+| Wide read + RMSNorm | 140.32 | 6.54% |
+| Dense | 53.94 | 2.52% |
+| LM head GEMM + other | 20.24 | 0.94% |
+
+\`process_input_kernel\` (MoE indexed input preparation) is the largest single MoE kernel and the most promising untouched prefill target on GB10.
+
+#### Prefill A/B (Spark B, \`lead/basalt-prefill\`)
+
+Two references were run: \`exact\` (tracked contents verified identical to \`59b77cc\`) and \`combo\` (prototype \`760be1c\` with both new switches off). Cold prefill is one new 32,768-token request and one 8,192-token request per server (HTTP TTFT, one output token); single observations per length.
+
+| Server | Cold 8K pp/s | Δ vs exact | Cold 32K pp/s | Δ vs exact / combo | c1 tok/s (run 1 / 2) | c8 tok/s (run 1 / 2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| \`exact\` (\`59b77cc\`) | 4,264.7 | — | 3,506.7 | — | 83.53 / 84.12 | 293.31 / 300.78 |
+| \`combo\` (switches off) | 4,287.0 | +0.5% | 3,827.5 | +9.1% / — | 82.82 / 81.22 | 293.23 / 291.62 |
+| GDP superchunk 128 | 3,689.8 | **−13.5%** | 3,132.1 | **−10.7% / −18.2%** | 86.23 / 85.19 | 298.61 / 299.62 |
+| MoE \`HUMMING_PREFILL_STAGES=2\` | 4,077.1 | **−4.4%** | 3,691.4 | +5.3% / −3.6% | 84.51 / 82.93 | 293.46 / 289.86 |
+
+- **Basalt GDP 128-token L2 superchunks + fused norm/quant** (\`VLLM_ML5_GDP_PREFILL_SUPERCHUNK=128\`, prototype \`760be1c\` + checkpoint fix \`7f3ca8d\`): each tile consumes the previous FP32 final state; real CUDA FLA at 8192 × 24, K=128, V=64 was **bit-exact** (max abs diff 0.0 for output, state and checkpoints). GDP allocator scratch fell **~46%** (peak over entry 1,147.5 → 621.1 MB; peak minus exit 1,097.1 → 570.7 MB) and summed GDP kernel time fell 779.72 → 678.90 ms, but per-superchunk FLA launch gaps made wall-clock prefill worse at both lengths (**−13.5% cold 8K, −10.7% to −18.2% cold 32K**). The fused norm/quant half was not implemented: \`RMSNormGated\` is only **12.16 ms (0.57%)** of 8K prefill. **REJECT** (fails zero-regression).
+- **Basalt MoE prefill \`tile_m=256\` / MXFP4×MXFP8 / \`HUMMING_PREFILL_STAGES=2\`**: \`tile_m=256\` has no resource fit on SM121 — the SM121 Humming tuner already caps tiles at 64 rows because 128 × 256 × 64 spilled at 255 registers. MXFP4×MXFP8 does not apply to our group-32 3-bit \`fp3\` expert weights (native MXFP4 needs a different packing; payload 3N/8 → N/2 bytes), and keeping a second ~45 GB copy on top of the 78.52 GiB model load and 16 GiB KV would exceed GB10 memory. The compatible variant, \`HUMMING_PREFILL_STAGES=2\` (no weight copy), lost **−4.4% at cold 8K** vs \`exact\` and was mixed at 32K (+5.3% vs \`exact\`, −3.6% vs \`combo\`); reducing GEMM stages leaves \`process_input_kernel\` untouched. **REJECT**.
+
+#### TensorFold DFlash2 drafter (Spark A, \`lead/dflash2-nemochonk\`, \`aa1e320\`)
+
+[\`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2\`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (921.7M params, 81 tensors, 1.84 GB BF16) was wired cleanly into \`MistralLarge5\` (block readout taps at blocks 0, 10, 19, 29, 39; target and draft CUDA graphs; Triton draft attention; linear verification) on top of the full \`59b77cc\` flag set. Single runs: c1 = mean of 5 serial prompts, c8 = aggregate of 8 concurrent prompts (512-token cap, temperature 0), prefill = 8,188-token prompt. Acceptance length = 1 + Δaccepted ÷ Δdrafts from \`/metrics\`.
+
+| Config | c1 tok/s | c8 aggregate tok/s | Prefill 8K pp/s | Accept. c1 (tok/rd) | Accept. c8 (tok/rd) | Δ c1 vs MTP=1 | Δ c8 vs MTP=1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **MTP=1 (prod \`59b77cc\`)** | **84.40** | **293.57** | 3,724.00 | 1.64 | 1.62 | — | — |
+| DFlash2 \`k=3\` | 59.00 | 171.56 | 3,829.86 | 1.82 | 1.76 | −30.1% | −41.6% |
+| DFlash2 \`k=3\` (Q2 off) | 60.27 | 171.28 | 3,831.74 | 1.89 | 1.76 | −28.6% | −41.7% |
+| DFlash2 \`k=7\` | 52.38 | 127.55 | 3,796.35 | 1.92 | 1.83 | −37.9% | −56.6% |
+| DFlash2 \`k=11\` | 49.16 | 109.37 | 3,818.26 | 1.97 | 1.89 | −41.8% | −62.7% |
+| DFlash2 \`k=15\` | 44.31 | 100.57 | 3,813.93 | 1.92 | 1.97 | −47.5% | −65.7% |
+
+Why it loses on GB10: the per-round cost (derived as c1 acceptance length ÷ c1 tok/s) rises to **~30.8 ms at \`k=3\`** and **~43.3 ms at \`k=15\`** vs **~19.4 ms for MTP=1** — the 1.84 GB BF16 drafter plus wide multi-token verification through GDP state snapshots, more touched experts and the shared INT4 \`lm_head\` (no draft-side shortlist). Meanwhile linear-verification acceptance on our INT4 + \`fp3\` target caps at **1.82–1.97 tok/rd**, far too low to amortize it. Greedy outputs also diverged from MTP=1 beyond the smoke prompt (losslessness unproven), and GSM8K / Needle were skipped since no config matched decode. Disabling Q2 at \`k=3\` gave no consistent change (+2.2% c1, −0.2% c8). **REJECT**; keep MTP=1.
+
 ### Enabling or disabling the stack
 
 Add these to the Pass 3 INT4-g32 environment (Quick start below). Every flag defaults to off, so the Pass 3 behavior is unchanged when they are unset.
