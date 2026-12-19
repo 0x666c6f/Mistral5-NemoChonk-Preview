@@ -250,6 +250,7 @@ if TYPE_CHECKING:
     VLLM_ML5_HUMMING_MOE_TUNE: str = ""
     VLLM_ML5_MOE_3BIT_MODE: Literal["off", "emulate", "uint3", "fp3"] = "off"
     VLLM_ML5_MOE_3BIT_HADAMARD: int = 0
+    VLLM_ML5_DROP_WEIGHT_PAGECACHE: bool = False
     VLLM_ML5_MOE_3BIT_PROTECT_LAYERS: str = "0,1,26,27"
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1914,6 +1915,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         env_with_choices("VLLM_ML5_MOE_3BIT_HADAMARD", "0", ["0", "32", "64", "128"])()
         or "0"
     ),
+    # Evict safetensors weight shards from the Linux page cache after loading
+    # via POSIX_FADV_DONTNEED (frees UMA memory on DGX Spark / GB10).
+    "VLLM_ML5_DROP_WEIGHT_PAGECACHE": lambda: os.getenv(
+        "VLLM_ML5_DROP_WEIGHT_PAGECACHE"
+    )
+    == "1",
     # Comma-separated target layer indices to keep at MXFP4, or "none".
     "VLLM_ML5_MOE_3BIT_PROTECT_LAYERS": lambda: os.getenv(
         "VLLM_ML5_MOE_3BIT_PROTECT_LAYERS", "0,1,26,27"

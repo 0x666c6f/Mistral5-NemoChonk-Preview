@@ -270,6 +270,30 @@ Two references were run: \`exact\` (tracked contents verified identical to \`59b
 
 Why it loses on GB10: the per-round cost (derived as c1 acceptance length ÷ c1 tok/s) rises to **~30.8 ms at \`k=3\`** and **~43.3 ms at \`k=15\`** vs **~19.4 ms for MTP=1** — the 1.84 GB BF16 drafter plus wide multi-token verification through GDP state snapshots, more touched experts and the shared INT4 \`lm_head\` (no draft-side shortlist). Meanwhile linear-verification acceptance on our INT4 + \`fp3\` target caps at **1.82–1.97 tok/rd**, far too low to amortize it. Greedy outputs also diverged from MTP=1 beyond the smoke prompt (losslessness unproven), and GSM8K / Needle were skipped since no config matched decode. Disabling Q2 at \`k=3\` gave no consistent change (+2.2% c1, −0.2% c8). **REJECT**; keep MTP=1.
 
+#### UMA memory, loader & host tuning (Spark A) and CUDA/speculative leads (Spark B)
+
+Evaluated on 2026-12-19 on top of `59b77cc` (128 GB UMA GB10, MTP=1).
+
+**Spark A (`lead/spark-a-sys-mem-moe`) — cold-load, UMA memory & host tuning:**
+
+| Config | Cold load | Idle Used | UMA Cached | KV tokens | c1 median | c8 median | Prefill 8K mean | Prefill 32K | Math | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| Baseline (`59b77cc`, KV 16G) | 123.99 s | 104.19 GiB | 17.36 GiB | 2.68M | 85.80 | 346.49 | 4,322.5 | 4,161.7 | 10/20 | Ref |
+| **Stacked combo (KV 12G + `VLLM_ML5_DROP_WEIGHT_PAGECACHE=1` + P-cores `taskset -c 5-9,15-19`)** | **114.46 s (−9.53 s)** | **102.12 GiB (−2.07 GiB)** | **2.41 GiB (−14.95 GiB)** | **2.01M** | **85.14** *(mean 85.07 vs 85.24)* | **356.95 (+3.0%)** | **4,347.7 (+25.2)** | **4,175.0 (+13.3)** | **12/20** | **KEEP** |
+| Opt 1 — MoE 3-bit tail-guard removal + Top-6 (`12,13,14,17,22,27`) | 119.86 s | 105.63 GiB (+1.43) | 15.96 GiB | 2.68M | 83.50 (−2.30) | 355.54 (+9.06) | 4,279.5 | — | 13/20 | **REJECT** |
+| Opt 2b — Sequential `readinto` safetensors loader (512 MiB rolling `DONTNEED`) | 145.68 s (+21.69 s) | 105.72 GiB (+1.53) | 13.17 GiB | 2.68M | 84.18 | 345.68 | 4,330.6 | — | — | **REJECT** |
+| Opt 2c — Pre-repacked `fp3`/INT4 disk cache (reuse) | 99.10 s (−24.89 s) | 105.27 GiB (+1.08) | 16.29 GiB | 2.68M | 86.60 | 345.01 | 4,339.8 | — | 12/20 | **REJECT** |
+
+- **KEPT**: `--kv-cache-memory-bytes 12G` + `VLLM_ML5_DROP_WEIGHT_PAGECACHE=1` (post-load `POSIX_FADV_DONTNEED` on safetensors shards) + GB10 P-core pinning (`taskset -c 5-9,15-19`). Cuts cold load by **9.53 s**, drops **14.95 GiB** of UMA page cache while retaining **2.01M KV tokens**, and gains **+3.0%** at c8 with neutral c1 and slightly higher 8K/32K prefill. *(Root-only host tweaks `/dev/cpu_dma_latency=0` and `nvidia-smi -lgc 300,2400` were skipped.)*
+- **REJECTED on Spark A**: Opt 1 (better math 13/20 and c8, but −2.30 tok/s c1 and +1.43 GiB idle RAM), Opt 2b (+21.69 s slower cold load), Opt 2c reuse (−24.89 s cold load, but ~26 GB disk footprint and failed exact text parity: 0/19 decode strings matched).
+
+**Spark B (`lead/spark-b-cuda-kernels`, vs `59b77cc` baseline: 86.53 c1 · 352.89 c8 · 101.38 repetitive c1 · 4,224 8K warm · 4,080 32K warm):**
+
+- **Under validation — Dual-stream `aux_stream` Humming TP1 (`0f050e6`)**: reached **92.23 tok/s c1 (+6.6%)**, **361.51 tok/s c8 (+2.4%)**, and **108.79 tok/s repetitive c1 (+7.3%)** with unchanged warm prefill (**4,237** 8K, **4,060** 32K; cold 32K 3,790). Held back for teacher-forced logit parity and GSM8K validation before merging.
+- **`q2-head` Zero-LUT FP16 + MXFP8 rescore**: `screen.cu` in `59b77cc` already uses LUT-free FP16 (`0x64006400`) dequantization (1.38 ms for 2 rows, 1.45 ms for 8 rows), and MXFP8 rescore is not equivalent to our asymmetric INT4-g32 head. Kept existing Q2 path.
+- **REJECTED — SplitMix64 bigram speculative cache (`b200791`)**: regressed decode (**79.48** c1, **86.93** repetitive) because MTP still runs its forward pass before substitution.
+- **REJECTED — Direct W4A4 `kind::mxf4` (`m16n8k64` `UE8M0`) prefill kernel (`spark_mxf4.cu`)**: instruction verified exact on SM121a (0.15 ms standalone), but incompatible directly with Humming's repacked `fp3` + asymmetric INT4 weights.
+
 ### Enabling or disabling the stack
 
 Add these to the Pass 3 INT4-g32 environment (Quick start below). Every flag defaults to off, so the Pass 3 behavior is unchanged when they are unset.
@@ -301,6 +325,7 @@ export VLLM_ML5_MOE_ADAPTIVE_TOPK=1              # L8 (set 0 to disable)
 export VLLM_ML5_MOE_TOPK_MIN=6
 export VLLM_ML5_MOE_TOPK_CUM_MASS=0.90
 export VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS=0,1,27
+export VLLM_ML5_DROP_WEIGHT_PAGECACHE=1          # post-load POSIX_FADV_DONTNEED (-15 GiB UMA page cache)
 ```
 
 Measured on the production config (KV 16 GiB, 262K context, 16 sequences) on Spark A: the **weight-preserving stack L1+L2+L3+L4+L7** (L6 and L8 off) reached **69.92** tok/s c1 (TTFT 110.1 ms), **228.32** tok/s c8 and 3,234.7 tok/s prefill, with GSM8K-300 **292/300** and Needle 35K PASS (10.4 s).

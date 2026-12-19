@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from vllm import envs
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
@@ -576,6 +577,11 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+
+        if envs.VLLM_ML5_DROP_WEIGHT_PAGECACHE:
+            from .ml5_io import drop_pages
+
+            drop_pages(glob.glob(os.path.join(model_config.model, "*.safetensors")))
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
