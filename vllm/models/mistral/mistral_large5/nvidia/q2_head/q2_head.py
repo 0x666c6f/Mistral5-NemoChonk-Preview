@@ -142,6 +142,54 @@ def _int4_g32_rescore_scatter_kernel(
     tl.store(out_ptr + row * VOCAB + token_id, val)
 
 
+@triton.jit
+def _bf16_rescore_scatter_kernel(
+    hidden_ptr,
+    weight_ptr,
+    ids_ptr,
+    scores_ptr,
+    out_ptr,
+    margin,
+    CAP: tl.constexpr,
+    DUAL: tl.constexpr,
+    VOCAB: tl.constexpr,
+    ROUND_BF16_OUT: tl.constexpr,
+):
+    """Exact BF16->FP32 dot product for screened candidates, fused with margin filter & scatter.
+
+    Grid: (rows, CAP). Candidates outside (rank < 16 or score >= best - margin) return
+    immediately without touching the BF16 lm_head weight table.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    rank = tl.program_id(1).to(tl.int64)
+
+    score = tl.load(scores_ptr + row * CAP + rank)
+    best = tl.load(scores_ptr + row * CAP)
+    if DUAL:
+        sixteenth = tl.load(scores_ptr + row * CAP + 15)
+        margin = tl.where(sixteenth < best - 3.5, 7.5, 3.5)
+    valid = (score > -float("inf")) & ((rank < 16) | (score >= best - margin))
+    if not valid:
+        return
+
+    token_id = tl.load(ids_ptr + row * CAP + rank).to(tl.int64)
+    h_row_ptr = hidden_ptr + row * 3072
+    w_row_ptr = weight_ptr + token_id * 3072
+
+    acc = tl.zeros((), dtype=tl.float32)
+    for chunk in tl.static_range(3):
+        k_offs = chunk * 1024 + tl.arange(0, 1024)
+        w_f32 = tl.load(w_row_ptr + k_offs).to(tl.float32)
+        h_f32 = tl.load(h_row_ptr + k_offs).to(tl.float32)
+        acc += tl.sum(w_f32 * h_f32, axis=0)
+
+    if ROUND_BF16_OUT:
+        val = acc.to(tl.bfloat16).to(out_ptr.dtype.element_ty)
+    else:
+        val = acc.to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * VOCAB + token_id, val)
+
+
 class Q2Head:
     """2-bit group-64 screening head with exact INT4-g32 rescore."""
 
@@ -201,6 +249,39 @@ class Q2Head:
             packed,
             scales,
             zp_u8,
+            ids,
+            scores,
+            result,
+            float(margin),
+            CAP=cap,
+            DUAL=cap >= 16 and os.getenv("VLLM_ML5_Q2_HEAD_DUAL") == "1",
+            VOCAB=approximate.shape[1],
+            ROUND_BF16_OUT=round_bf16_out,
+            num_warps=4,
+        )
+        return result
+
+    def rescore_bf16(
+        self,
+        hidden: torch.Tensor,
+        weight_bf16: torch.Tensor,
+        margin: float = 10.0,
+        cap: int = 512,
+        approximate: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
+        round_bf16_out: bool = False,
+    ) -> torch.Tensor:
+        if approximate is None:
+            approximate = self.screen(hidden)
+        scores, ids = approximate.topk(cap, dim=-1)
+        hidden_c = hidden.contiguous()
+        dtype = out_dtype or hidden_c.dtype
+        result = torch.full(
+            approximate.shape, -torch.inf, dtype=dtype, device=hidden_c.device
+        )
+        _bf16_rescore_scatter_kernel[(hidden_c.shape[0], cap)](
+            hidden_c,
+            weight_bf16,
             ids,
             scores,
             result,
@@ -295,3 +376,19 @@ def quantize_from_int4(
         return deq.reshape(-1, HIDDEN_SIZE)
 
     return quantize_rows_to_q2(dequant_chunk, num_rows=packed.shape[0], device=device)
+
+
+@torch.no_grad()
+def quantize_from_bf16(
+    weight_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build Q2 screening weights directly from an unquantized BF16 lm_head."""
+    assert weight_bf16.shape == (VOCAB_SIZE, HIDDEN_SIZE)
+    assert weight_bf16.dtype == torch.bfloat16
+
+    def dequant_chunk(start: int, end: int) -> torch.Tensor:
+        return weight_bf16[start:end].float()
+
+    return quantize_rows_to_q2(
+        dequant_chunk, num_rows=weight_bf16.shape[0], device=weight_bf16.device
+    )
