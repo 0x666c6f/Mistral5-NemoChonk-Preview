@@ -360,7 +360,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
             # Preserve addresses across weight reloads for captured graphs.
             if not hasattr(layer, "_ml5_sparse_w2"):
-                layer._ml5_sparse_w2 = SparseW2(w2_weight.device)
+                layer._ml5_sparse_w2 = SparseW2(w2_weight.device, exact=envs.VLLM_ML5_SPARSE_W2_EXACT)
             layer._ml5_sparse_w2.pack(w2_weight, w2_weight_scale)
 
         mode = envs.VLLM_ML5_MOE_3BIT_MODE

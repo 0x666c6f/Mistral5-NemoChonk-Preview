@@ -82,6 +82,21 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     if _online_mxfp8_enabled():
         if vllm_config.parallel_config.tensor_parallel_size != 1:
             raise ValueError("VLLM_ML5_ONLINE_MXFP8 requires TP=1")
+        if envs.VLLM_ML5_BF16_LATENT:
+            latent_excl = [f"*{p}" for p in _LATENT_PROJECTIONS]
+            for qd in (hf_qcfg, text_qcfg):
+                if isinstance(qd, dict):
+                    ex = qd.setdefault("exclude_modules", [])
+                    for pat in latent_excl:
+                        if pat not in ex:
+                            ex.append(pat)
+            if has_built_mxfp8:
+                for pat in latent_excl:
+                    if pat not in quant_config.exclude_modules:
+                        quant_config.exclude_modules.append(pat)
+            logger.info_once(
+                "VLLM_ML5_BF16_LATENT: keeping routed latent projections in BF16"
+            )
         return
 
     load_format = vllm_config.load_config.load_format
