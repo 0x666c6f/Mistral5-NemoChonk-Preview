@@ -294,6 +294,28 @@ Evaluated on 2026-12-19 on top of `59b77cc` (128 GB UMA GB10, MTP=1).
 - **REJECTED — SplitMix64 bigram speculative cache (`b200791`)**: regressed decode (**79.48** c1, **86.93** repetitive) because MTP still runs its forward pass before substitution.
 - **REJECTED — Direct W4A4 `kind::mxf4` (`m16n8k64` `UE8M0`) prefill kernel (`spark_mxf4.cu`)**: instruction verified exact on SM121a (0.15 ms standalone), but incompatible directly with Humming's repacked `fp3` + asymmetric INT4 weights.
 
+### `spark.cu` exploration & W25 v3 (2.25 bpw WHT64-LDLQ MoE in vLLM) (2026-12-20, Spark A)
+
+Spark A (`gx10-24a6`, GB10 SM121). Baseline = current **prod vLLM** (`MTP=2`, FR shortlist 44800, 512K, `KV=12G`, MXFP8 SMQA/Latent/Indexer, INT4-g32 GDP, `VLLM_ML5_MOE_ADAPTIVE_TOPK=1`). GSM8K-300 is paired (`c16`, T=0) with exact McNemar vs baseline. Kernels and the 2.25 bpw checkpoint come from [@andginja](https://github.com/andginja) ([`andginja/spark.cu`](https://github.com/andginja/spark.cu) @ `dfad3e2` and [`andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw`](https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw), MIT). Production on Spark A was restored after each run; branch is local, not pushed.
+
+| Config | Weights | Host RAM free | Load | GSM8K-300 | GSM8K tok/s | c1 T=0 | c1 T=0.6 | c4 T=0 | c8 T=0 | validate / Needle 32K | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Prod vLLM (baseline)** | 78.27 GiB | 18 GiB | 86.13 s | 291/300 (97.00%) | 392.12 | 83.54 | 75.36 | 179.34 | 220.98 | 13/13 · 3/3 | Kept |
+| Track 3 — `spark.cu` standalone `crown99` | — | — | — | 294/300 (`p=0.453`) | 293.53 | — | — | — | — | — | Dropped |
+| Track 3 — `spark.cu` standalone `turbo` | — | — | — | 285/300 (`p=0.146`) | 341.16 | — | — | — | — | — | Dropped |
+| Track 2 — LExI fixed top-k K6 | — | — | — | 288/300 (+5,860 tok generated) | — | — | — | — | — | — | Rejected |
+| Track 2 — LExI fixed top-k K8 | — | — | — | 292/300 | −0.89% vs prod | — | — | — | — | — | Rejected |
+| **Track 1 — W25 v3 (`f3884eb`)** | **34.87 GiB (−43.40)** | **63 GiB (+45)** | **58.60 s (−27.53)** | 289/300 (96.33%, `p=0.727`) | **402.35 (+2.6%)** | **92.94 (+11.3%)** | **79.74 (+5.8%)** | **180.69 (+0.8%)** | **237.96 (+7.7%)** | 13/13 · 3/3 | Opt-in, test deploy on Spark A |
+
+- **Track 3 (`spark.cu` standalone @ `dfad3e2`)**: `SPARK_FREE_MXFP4_PREFILL=1` frees memory (`39.70 GiB`) but costs **−76%** cold prefill → dropped for prod.
+- **Track 2 (LExI fixed top-k)**: superseded by prod `VLLM_ML5_MOE_ADAPTIVE_TOPK=1` (`min=6`, mass `0.90`, exclude `0,1,27`) → rejected.
+- **Track 1 (`moe_wht64_ldlq_225.bin` ported into vLLM, branch `lead/moe-wht64-ldlq-225`, v1 `5379b32` → v2 `2fd7d0d` → **v3 `f3884eb`**)**: native PyTorch/CUDA op `ml5w25::experts`, masked-slot skip (`id<0` / `w=0`), grouped `m16` path (`M<256`), WMMA Tensor Core `16x64` FP16 tiled prefill (`M>=256`) with 32-route weight-tile reuse + 3,200-row chunks (~349 MiB bounded scratch), CUDA Graph bit-exact (33/33 shapes).
+  - `c4 T=0` 5-pass mean: 176.24 ± 2.15 tok/s (−1.7% vs prod).
+  - Cold prefill: **3,291 tok/s** on 5,960 tok (1.811 s, +28% vs v2) and **3,276 tok/s** on 8,139 tok (2.485 s).
+  - Microbench (6 active routes vs Humming MXFP4): **1.92×** faster at `M=1` (59.6 vs 114.2 µs), **1.47×** at `M=12` (526.4 vs 773.6 µs), **1.10×** at `M=512` (7.10 vs 7.83 ms); still **1.42× / 1.64×** slower at `M=4096 / 8192` (18.14 / 32.67 ms vs 12.76 / 19.98 ms; W2 −38.8% vs v2).
+  - Quality: `validate.py` 13/13, Needle 32K 3/3, GSM8K-300 289/300 (McNemar `p=0.727` vs 291/300; W25 v2 scored 291/300, `p=1.000`).
+
+
 ### Enabling or disabling the stack
 
 Add these to the Pass 3 INT4-g32 environment (Quick start below). Every flag defaults to off, so the Pass 3 behavior is unchanged when they are unset.
@@ -397,6 +419,7 @@ Other related community efforts to run NemoChonk-Nano on DGX Spark:
 - [benjaminpetit/nemochonk-gb10](https://github.com/benjaminpetit/nemochonk-gb10): early GB10 work on NemoChonk.
 - basecampbernie: MXFP4 + MTP=3 runs on a single DGX Spark.
 - dkpeall / ashxhart and the `davidkinnes/TensorFold` `feat/mistral5` branch: native NemoChonk-Nano support in TensorFold, benchmarked above.
+- [@andginja](https://github.com/andginja): [`spark.cu`](https://github.com/andginja/spark.cu) (`dfad3e2`) and the `Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw` checkpoint (MIT), basis of the W25 2.25 bpw MoE path.
 
 Parts of the Pass 0 mix were adapted from the tonyd2wild and sojufx repositories (Apache-2.0).
 
