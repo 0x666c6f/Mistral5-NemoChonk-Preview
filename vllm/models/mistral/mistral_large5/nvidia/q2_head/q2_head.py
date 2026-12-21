@@ -207,7 +207,7 @@ class Q2Head:
         self.launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_void_p]
         self.launch.restype = ctypes.c_int
         self._screen_buf = torch.empty(
-            (16, VOCAB_SIZE), dtype=torch.float32, device=codes.device
+            (32, VOCAB_SIZE), dtype=torch.float32, device=codes.device
         )
 
     def screen(self, hidden: torch.Tensor) -> torch.Tensor:

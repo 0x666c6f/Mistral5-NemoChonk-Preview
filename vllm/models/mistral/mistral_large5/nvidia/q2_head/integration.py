@@ -278,7 +278,7 @@ def sample(runner, hidden: torch.Tensor, batch, grammar) -> torch.Tensor:
     modes = getattr(runner, "_q2_safe_slots", {})
     safe = (
         not batch.has_prefill
-        and 1 <= hidden.shape[0] <= 16
+        and 1 <= hidden.shape[0] <= 32
         and batch.num_reqs > 0
         and all(modes.get(slot, False) for slot in batch.idx_mapping_np)
     )
