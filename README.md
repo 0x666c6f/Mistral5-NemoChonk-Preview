@@ -298,6 +298,8 @@ Evaluated on 2026-12-19 on top of `59b77cc` (128 GB UMA GB10, MTP=1).
 
 Spark A (`gx10-24a6`, GB10 SM121). Baseline = current **prod vLLM** (`MTP=2`, FR shortlist 44800, 512K, `KV=12G`, MXFP8 SMQA/Latent/Indexer, INT4-g32 GDP, `VLLM_ML5_MOE_ADAPTIVE_TOPK=1`). GSM8K-300 is paired (`c16`, T=0) with exact McNemar vs baseline. Kernels and the 2.25 bpw checkpoint come from [@andginja](https://github.com/andginja) ([`andginja/spark.cu`](https://github.com/andginja/spark.cu) @ `dfad3e2` and [`andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw`](https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw), MIT). Production on Spark A was restored after each run; branch is local, not pushed.
 
+**Deployment-bench suite** (harder, varied prompts). Throughput and GSM8K-300 figures in the table below are from that suite: W25 v3 (`f3884eb`) **92.94 tok/s** c1 T=0, **79.74** c1 T=0.6, **180.69** c4 T=0, **237.96** c8 T=0, GSM8K-300 **289/300** @ `max_tokens=1024` (`p=0.727` vs **291/300** baseline). GSM8K-300 @ `max_tokens=2048`: **295/300**. A follow-up **warm-decode suite** on the same W25 v3 (`f3884eb`) commit with `MTP=2` is reported in the subsection below; the two c1 T=0 figures (`92.94` vs `108.78 tok/s`) come from those two protocols.
+
 | Config | Weights | Host RAM free | Load | GSM8K-300 | GSM8K tok/s | c1 T=0 | c1 T=0.6 | c4 T=0 | c8 T=0 | validate / Needle 32K | Verdict |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | **Prod vLLM (baseline)** | 78.27 GiB | 18 GiB | 86.13 s | 291/300 (97.00%) | 392.12 | 83.54 | 75.36 | 179.34 | 220.98 | 13/13 · 3/3 | Kept |
@@ -313,7 +315,22 @@ Spark A (`gx10-24a6`, GB10 SM121). Baseline = current **prod vLLM** (`MTP=2`, FR
   - `c4 T=0` 5-pass mean: 176.24 ± 2.15 tok/s (−1.7% vs prod).
   - Cold prefill: **3,291 tok/s** on 5,960 tok (1.811 s, +28% vs v2) and **3,276 tok/s** on 8,139 tok (2.485 s).
   - Microbench (6 active routes vs Humming MXFP4): **1.92×** faster at `M=1` (59.6 vs 114.2 µs), **1.47×** at `M=12` (526.4 vs 773.6 µs), **1.10×** at `M=512` (7.10 vs 7.83 ms); still **1.42× / 1.64×** slower at `M=4096 / 8192` (18.14 / 32.67 ms vs 12.76 / 19.98 ms; W2 −38.8% vs v2).
-  - Quality: `validate.py` 13/13, Needle 32K 3/3, GSM8K-300 289/300 (McNemar `p=0.727` vs 291/300; W25 v2 scored 291/300, `p=1.000`).
+  - Quality: `validate.py` 13/13, Needle 32K 3/3, GSM8K-300 **289/300** @ `max_tokens=1024` (McNemar `p=0.727` vs **291/300** baseline; W25 v2 scored 291/300, `p=1.000`). GSM8K-300 @ `max_tokens=2048`: **295/300**.
+
+#### W25 v3 (`f3884eb`) warm-decode suite (`bench_suite.py`)
+
+Follow-up run on the exact same W25 v3 `f3884eb` commit with `MTP=2` and no dual-stream.
+
+**Protocol:** prepared 5,633-token cached prompt, `max_tokens=256`, `ignore_eos=True`. Decode-only throughput `255 * c / (t_last - t_first)`, TTFT excluded. 5 passes after 1 excluded warmup.
+
+**Results** (aggregate tok/s, `r0` control on `f3884eb`):
+
+| Temperature | c1 | c4 | c8 |
+| --- | ---: | ---: | ---: |
+| `T=0` | **108.78 ± 2.02** (range `106.62–110.73`, MTP acceptance `50.79%`) | **279.68 ± 28.63** (`53.21%` MTP) | **365.52 ± 51.19** (`51.32%` MTP) |
+| `T=0.6` | 102.87 | 254.78 | 350.55 |
+
+The gap between `92.94` and `108.78 tok/s` is purely due to the benchmark harness/prompt differences (cached warm prompt + decode-only timing + ~50.8% MTP acceptance vs harder varied prompts in the earlier deployment-bench suite), not a different commit, MTP config, or dual-stream.
 
 
 ### Enabling or disabling the stack
