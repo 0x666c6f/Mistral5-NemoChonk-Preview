@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
@@ -68,6 +68,30 @@ def _compact_kernel(X, Ids, Vals, Counts):
 
 
 @triton.jit
+def _clamped_relu2_compact_kernel(X, Ids, Vals, Counts, limit):
+    """Bit-exact fused clamped-ReLU^2 activation + nonzero compaction.
+
+    Matches `_clamped_relu2_bf16` + `_compact_kernel` identically while skipping
+    the intermediate [pairs, 4096] BF16 global write/read and avoiding tanh on
+    non-positive pre-activations (~87.7% of elements in decode).
+    """
+    pair = tl.program_id(0)
+    k = tl.arange(0, 4096)
+    x = tl.load(X + pair * 4096 + k).to(tl.float32)
+    pos_x = x > 0.0
+    clamped = tl.where(
+        pos_x, (limit * tldevice.tanh(tl.div_rn(x, limit))).to(tl.bfloat16), 0.0
+    )
+    cf = clamped.to(tl.float32)
+    val = (cf * cf).to(tl.bfloat16)
+    active = val != 0.0
+    pos = tl.cumsum(active.to(tl.int32), 0) - 1
+    tl.store(Ids + pair * 4096 + pos, k, active)
+    tl.store(Vals + pair * 4096 + pos, val, active)
+    tl.store(Counts + pair, tl.sum(active.to(tl.int32), 0))
+
+
+@triton.jit
 def _sparse_w2_decode_kernel(
     Experts, Ids, Vals, Counts, Col, Scale, Out, BN: tl.constexpr, BK: tl.constexpr
 ):
@@ -83,8 +107,12 @@ def _sparse_w2_decode_kernel(
         k = tl.load(Ids + offset, i < count, 0).to(tl.int32)
         val = tl.load(Vals + offset, i < count, 0.0).to(tl.float32)
         col = expert * 4096 + k
-        x = tl.load(Col + col[:, None] * 384 + n[None, :])
-        scale = tl.load(Scale + col[:, None] * 24 + n[None, :] // 16)
+        x = tl.load(
+            Col + col[:, None] * 384 + n[None, :], eviction_policy="evict_first"
+        )
+        scale = tl.load(
+            Scale + col[:, None] * 24 + n[None, :] // 16, eviction_policy="evict_first"
+        )
         lo, hi = _unpack(x)
         factor = val[:, None] * _scale(scale)
         even += lo * factor
@@ -115,12 +143,16 @@ class SparseW2:
             self.w2_col_scale,
         )
 
-    def __call__(
-        self, x: torch.Tensor, experts: torch.Tensor, out: torch.Tensor
-    ) -> None:
+    def _run_decode(self, experts: torch.Tensor, out: torch.Tensor) -> None:
         pairs = experts.numel()
-        _compact_kernel[(pairs,)](x, self.ids, self.vals, self.counts)
-        bn, bk, warps = 256, 32, 4
+        # Cold-L2 GB10 (48 SM) schedule: higher block residency via 2-warp/2-stage
+        # tiles with streaming evict_first hints avoids L2 thrashing at c4-c8.
+        if pairs <= 40:
+            bn, bk, warps, stages = 256, 32, 4, 2
+        elif pairs <= 100:
+            bn, bk, warps, stages = 128, 32, 2, 2
+        else:
+            bn, bk, warps, stages = 256, 16, 2, 2
         _sparse_w2_decode_kernel[(768 // bn, pairs)](
             experts,
             self.ids,
@@ -132,4 +164,31 @@ class SparseW2:
             bn,
             bk,
             num_warps=warps,
+            num_stages=stages,
         )
+
+    def __call__(
+        self, x: torch.Tensor, experts: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        pairs = experts.numel()
+        _compact_kernel[(pairs,)](x, self.ids, self.vals, self.counts)
+        self._run_decode(experts, out)
+
+    def fused_clamped_relu2_call(
+        self,
+        raw_gate_up: torch.Tensor,
+        limit: float,
+        experts: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        pairs = experts.numel()
+        act_warps = 8 if pairs >= 120 else 4
+        _clamped_relu2_compact_kernel[(pairs,)](
+            raw_gate_up,
+            self.ids,
+            self.vals,
+            self.counts,
+            limit,
+            num_warps=act_warps,
+        )
+        self._run_decode(experts, out)
