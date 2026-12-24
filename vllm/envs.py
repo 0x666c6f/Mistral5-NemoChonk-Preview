@@ -164,6 +164,8 @@ if TYPE_CHECKING:
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
     VLLM_ML5_KEEP_LATENT: bool = False
+    VLLM_ML5_BF16_LATENT: bool = False
+    VLLM_ML5_SPARSE_W2_EXACT: bool = False
     VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
     VLLM_PARSER_DROP_INFO_CACHE: bool = False
     VLLM_MTP_LM_HEAD_PAD_M: int = 0
@@ -1878,9 +1880,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ML5_FAST_MOE_ACT": lambda: maybe_convert_bool(
         os.environ.get("VLLM_ML5_FAST_MOE_ACT", "0")
     ),
-    # Requantize routed MXFP4 down projections along N for sparse decode.
-    "VLLM_ML5_SPARSE_W2": lambda: maybe_convert_bool(
-        os.environ.get("VLLM_ML5_SPARSE_W2", "0")
+    # Sparse decode for routed MXFP4 down projections (1=N-requant, exact=zero-requant).
+    "VLLM_ML5_SPARSE_W2": lambda: (
+        os.getenv("VLLM_ML5_SPARSE_W2", "0").lower() in ("true", "1", "exact")
+    ),
+    "VLLM_ML5_SPARSE_W2_EXACT": lambda: (
+        os.getenv("VLLM_ML5_SPARSE_W2_EXACT", "0").lower() in ("true", "1")
+        or os.getenv("VLLM_ML5_SPARSE_W2", "0").lower() == "exact"
+    ),
+    # Keep ML5 routed MoE latent down/up projections in checkpoint BF16 under online quant.
+    "VLLM_ML5_BF16_LATENT": lambda: (
+        os.getenv("VLLM_ML5_BF16_LATENT", "0").lower() in ("true", "1")
     ),
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (

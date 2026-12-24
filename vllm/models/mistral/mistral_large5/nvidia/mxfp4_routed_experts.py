@@ -511,6 +511,12 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        if (
+            envs.VLLM_ML5_BF16_LATENT
+            and isinstance(layer, LinearBase)
+            and prefix.endswith(_LATENT_PROJECTIONS)
+        ):
+            return UnquantizedLinearMethod()
         if envs.VLLM_ML5_ONLINE_INT4 and isinstance(layer, LinearBase | ParallelLMHead):
             return self._online_int4_linear_method(layer, prefix)
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
@@ -541,6 +547,8 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
             )
         if keep:
             return super().get_quant_method(layer, prefix)
+        if envs.VLLM_ML5_BF16_LATENT and prefix.endswith(_LATENT_PROJECTIONS):
+            return UnquantizedLinearMethod()
         if envs.VLLM_ML5_KEEP_LATENT and prefix.endswith(_LATENT_PROJECTIONS):
             # Also when the checkpoint has no scales for them (excluded).
             return build_linear_method(self, self.quant_method, prefix)
