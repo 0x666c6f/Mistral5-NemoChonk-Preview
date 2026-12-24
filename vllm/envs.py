@@ -164,6 +164,7 @@ if TYPE_CHECKING:
     VLLM_ML5_INT4_MSE_CLIP: bool = False
     VLLM_ML5_KEEP_ATTN: bool = False
     VLLM_ML5_KEEP_LATENT: bool = False
+    VLLM_ML5_MOE_DUAL_STREAM: bool = False
     VLLM_ML5_HUMMING_MXFP8_TILE_FIX: bool = False
     VLLM_PARSER_DROP_INFO_CACHE: bool = False
     VLLM_MTP_LM_HEAD_PAD_M: int = 0
@@ -1881,6 +1882,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Requantize routed MXFP4 down projections along N for sparse decode.
     "VLLM_ML5_SPARSE_W2": lambda: maybe_convert_bool(
         os.environ.get("VLLM_ML5_SPARSE_W2", "0")
+    ),
+    # Overlap shared_experts on an auxiliary CUDA stream with routed_experts at TP=1.
+    "VLLM_ML5_MOE_DUAL_STREAM": lambda: (
+        os.getenv("VLLM_ML5_MOE_DUAL_STREAM", "0").lower() in ("true", "1")
     ),
     # Fuse the three Householder updates per token in ML5's FLA decode fallback.
     "VLLM_ML5_FAST_GDP_DECODE": lambda: (
